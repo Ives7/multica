@@ -12,8 +12,6 @@ func TestGetConfigIncludesRuntimeAuthConfig(t *testing.T) {
 	testHandler.Storage = &mockStorage{}
 	defer func() { testHandler.Storage = origStorage }()
 
-	t.Setenv("ALLOW_SIGNUP", "false")
-	t.Setenv("GOOGLE_CLIENT_ID", "google-client-id")
 	t.Setenv("POSTHOG_API_KEY", "phc_test")
 	t.Setenv("POSTHOG_HOST", "https://eu.i.posthog.com")
 
@@ -33,11 +31,8 @@ func TestGetConfigIncludesRuntimeAuthConfig(t *testing.T) {
 	if cfg.CdnDomain != "cdn.example.com" {
 		t.Fatalf("cdn_domain: want cdn.example.com, got %q", cfg.CdnDomain)
 	}
-	if cfg.AllowSignup {
-		t.Fatalf("allow_signup: want false, got true")
-	}
-	if cfg.GoogleClientID != "google-client-id" {
-		t.Fatalf("google_client_id: want google-client-id, got %q", cfg.GoogleClientID)
+	if cfg.LoginURL != "/api/auth/lark/authorize" {
+		t.Fatalf("login_url: want /api/auth/lark/authorize, got %q", cfg.LoginURL)
 	}
 	if cfg.PosthogKey != "phc_test" {
 		t.Fatalf("posthog_key: want phc_test, got %q", cfg.PosthogKey)

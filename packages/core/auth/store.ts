@@ -9,7 +9,8 @@ export interface AuthStoreOptions {
   storage: StorageAdapter;
   onLogin?: () => void;
   onLogout?: () => void;
-  /** When true, rely on HttpOnly cookies instead of localStorage for auth tokens. */
+  /** When true, rely on HttpOnly sid cookies (web). When false, the runtime
+   *  authenticates via a long-lived PAT stashed in storage (desktop / CLI). */
   cookieAuth?: boolean;
 }
 
@@ -18,10 +19,13 @@ export interface AuthState {
   isLoading: boolean;
 
   initialize: () => Promise<void>;
-  sendCode: (email: string) => Promise<void>;
-  verifyCode: (email: string, code: string) => Promise<User>;
-  loginWithGoogle: (code: string, redirectUri: string) => Promise<User>;
-  loginWithToken: (token: string) => Promise<User>;
+  /**
+   * Persist a PAT (mul_…) and resolve the matching user. Used by the
+   * desktop / CLI handoff flow after redeem nonce → PAT. Web sessions
+   * never call this — the HttpOnly sid cookie is set by the OAuth
+   * callback before the SPA boots.
+   */
+  loginWithPAT: (token: string) => Promise<User>;
   logout: () => void;
   setUser: (user: User) => void;
   refreshMe: () => Promise<void>;
@@ -36,8 +40,10 @@ export function createAuthStore(options: AuthStoreOptions) {
 
     initialize: async () => {
       if (cookieAuth) {
-        // In cookie mode, the HttpOnly cookie is sent automatically.
-        // Try to fetch the current user — if the cookie exists the server will accept it.
+        // Web: the HttpOnly sid cookie is sent automatically. Auth
+        // bootstrap (the global wrapper) is responsible for redirecting
+        // to /api/auth/lark/authorize when getMe returns 401; this store
+        // just records the result.
         try {
           const user = await api.getMe();
           set({ user, isLoading: false });
@@ -47,7 +53,7 @@ export function createAuthStore(options: AuthStoreOptions) {
         return;
       }
 
-      // Token mode: read from localStorage (Electron / legacy).
+      // Native client (desktop / CLI): the PAT is in local storage.
       const token = storage.getItem("multica_token");
       if (!token) {
         set({ isLoading: false });
@@ -60,13 +66,10 @@ export function createAuthStore(options: AuthStoreOptions) {
         const user = await api.getMe();
         set({ user, isLoading: false });
       } catch (err) {
-        // Only clear the stored token on a genuine auth failure (401). For
-        // transient errors — network blips, backend rolling restarts, 5xx,
-        // aborted fetches — keep the token so the next initialize() (next
-        // page load or focus-refresh) can retry. The 401 path's token
-        // cleanup is handled upstream by ApiClient.handleUnauthorized via
-        // the onUnauthorized callback; we only need to reset the in-memory
-        // user + workspace state here.
+        // Only clear stored credentials on a genuine 401 — transient
+        // network issues should not log the user out. The actual cleanup
+        // (storage.removeItem) is handled upstream by ApiClient.handleUnauthorized;
+        // here we only reset the in-memory user + workspace state.
         if (err instanceof ApiError && err.status === 401) {
           setCurrentWorkspace(null, null);
         }
@@ -74,48 +77,20 @@ export function createAuthStore(options: AuthStoreOptions) {
       }
     },
 
-    sendCode: async (email: string) => {
-      await api.sendCode(email);
-    },
-
-    verifyCode: async (email: string, code: string) => {
-      const { token, user } = await api.verifyCode(email, code);
-      if (!cookieAuth) {
-        // Token mode: persist for Electron / legacy.
-        storage.setItem("multica_token", token);
-        api.setToken(token);
-      }
-      onLogin?.();
-      identifyAnalytics(user.id, { email: user.email, name: user.name });
-      set({ user });
-      return user;
-    },
-
-    loginWithGoogle: async (code: string, redirectUri: string) => {
-      const { token, user } = await api.googleLogin(code, redirectUri);
-      if (!cookieAuth) {
-        storage.setItem("multica_token", token);
-        api.setToken(token);
-      }
-      onLogin?.();
-      identifyAnalytics(user.id, { email: user.email, name: user.name });
-      set({ user });
-      return user;
-    },
-
-    loginWithToken: async (token: string) => {
+    loginWithPAT: async (token: string) => {
       storage.setItem("multica_token", token);
       api.setToken(token);
       const user = await api.getMe();
       onLogin?.();
-      identifyAnalytics(user.id, { email: user.email, name: user.name });
+      identifyAnalytics(user.id, { email: user.email ?? undefined, name: user.name });
       set({ user, isLoading: false });
       return user;
     },
 
     logout: () => {
       if (cookieAuth) {
-        // Clear server-side HttpOnly cookie.
+        // Best-effort server-side session destroy; the cookie is HttpOnly
+        // so this is the only way to evict it.
         api.logout().catch(() => {});
       }
       storage.removeItem("multica_token");

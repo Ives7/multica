@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestIsSecureCookie(t *testing.T) {
@@ -63,7 +64,8 @@ func TestSetAuthCookies_HTTPSelfHost(t *testing.T) {
 	t.Setenv("COOKIE_DOMAIN", "192.168.5.5")
 
 	rec := httptest.NewRecorder()
-	if err := SetAuthCookies(rec, "test-token"); err != nil {
+	t.Setenv("CSRF_SECRET", "test-csrf-secret-must-be-at-least-32b")
+	if err := SetAuthCookies(rec, "AbCdEf01234567890123456789_-AbCdEf01234567ab", time.Hour); err != nil {
 		t.Fatalf("SetAuthCookies: %v", err)
 	}
 
@@ -86,7 +88,8 @@ func TestSetAuthCookies_HTTPSProduction(t *testing.T) {
 	t.Setenv("COOKIE_DOMAIN", "app.example.com")
 
 	rec := httptest.NewRecorder()
-	if err := SetAuthCookies(rec, "test-token"); err != nil {
+	t.Setenv("CSRF_SECRET", "test-csrf-secret-must-be-at-least-32b")
+	if err := SetAuthCookies(rec, "AbCdEf01234567890123456789_-AbCdEf01234567ab", time.Hour); err != nil {
 		t.Fatalf("SetAuthCookies: %v", err)
 	}
 

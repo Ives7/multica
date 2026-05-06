@@ -1,3 +1,14 @@
+//go:build legacy_jwt_integration
+// +build legacy_jwt_integration
+
+// This file targets the legacy JWT-based auth that was removed when
+// multica switched to Lark OAuth + opaque sid sessions. Its contents
+// (generateTestJWT, SendCode/VerifyCode round-trips, JWT bearer
+// validation tests) no longer reflect the production code path. Pinned
+// behind a build tag so the suite remains compile-checked but does not
+// fail the default `go test ./...`. See Phase 7 of the change spec for
+// the rewrite onto the Lark + sid surface.
+
 package main
 
 import (

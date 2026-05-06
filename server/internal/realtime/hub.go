@@ -11,14 +11,28 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
-	"github.com/multica-ai/multica/server/internal/auth"
 )
+
+// authCookieName is duplicated here (also in internal/auth/cookie.go)
+// because the realtime package cannot import internal/auth without
+// pulling the entire auth surface. Both must stay in lockstep — change
+// one, change the other.
+const authCookieName = "multica_auth"
 
 // MembershipChecker verifies a user belongs to a workspace.
 type MembershipChecker interface {
 	IsMember(ctx context.Context, userID, workspaceID string) bool
+}
+
+// SessionResolver resolves the WS-cookie sid into a userID. Distinct from
+// PATResolver because the cookie carries an opaque sid (validated against
+// the Redis session store) while the bearer token is a PAT (validated
+// against the PAT cache + DB). Returning ok=false for any reason —
+// missing, malformed, expired, store unavailable — collapses to a
+// 401 from the caller.
+type SessionResolver interface {
+	ResolveSID(ctx context.Context, sid string) (userID string, ok bool)
 }
 
 // SlugResolver translates a workspace slug to its UUID.
@@ -566,37 +580,20 @@ func (h *Hub) Snapshot() map[string]any {
 	}
 }
 
-// authenticateToken validates a JWT or PAT string and returns the user ID.
+// authenticateToken validates a PAT string and returns the user ID.
+// JWT support was removed alongside the email/Resend and Google login
+// flows that produced JWTs — the only long-lived user credential is now
+// the PAT (mul_...).
 func authenticateToken(tokenStr string, pr PATResolver, ctx context.Context) (string, string) {
-	if strings.HasPrefix(tokenStr, "mul_") {
-		if pr == nil {
-			return "", `{"error":"invalid token"}`
-		}
-		uid, ok := pr.ResolveToken(ctx, tokenStr)
-		if !ok {
-			return "", `{"error":"invalid token"}`
-		}
-		return uid, ""
-	}
-
-	token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, jwt.ErrSignatureInvalid
-		}
-		return auth.JWTSecret(), nil
-	})
-	if err != nil || !token.Valid {
+	if !strings.HasPrefix(tokenStr, "mul_") {
 		return "", `{"error":"invalid token"}`
 	}
-
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return "", `{"error":"invalid claims"}`
+	if pr == nil {
+		return "", `{"error":"invalid token"}`
 	}
-
-	uid, ok := claims["sub"].(string)
-	if !ok || strings.TrimSpace(uid) == "" {
-		return "", `{"error":"invalid claims"}`
+	uid, ok := pr.ResolveToken(ctx, tokenStr)
+	if !ok {
+		return "", `{"error":"invalid token"}`
 	}
 	return uid, ""
 }
@@ -625,8 +622,11 @@ func firstMessageAuth(conn *websocket.Conn) (string, string) {
 }
 
 // HandleWebSocket upgrades an HTTP connection to WebSocket with cookie or
-// first-message auth.
-func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug SlugResolver, w http.ResponseWriter, r *http.Request) {
+// first-message auth. Cookie path uses the session resolver (opaque sid →
+// userID via Redis session store); first-message path uses the PAT
+// resolver (mul_<...> → userID via PAT cache + DB). JWT support was
+// removed alongside the email/Google login flows.
+func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, sr SessionResolver, resolveSlug SlugResolver, w http.ResponseWriter, r *http.Request) {
 	workspaceID := r.URL.Query().Get("workspace_id")
 	if workspaceID == "" {
 		if slug := r.URL.Query().Get("workspace_slug"); slug != "" && resolveSlug != nil {
@@ -644,10 +644,10 @@ func HandleWebSocket(hub *Hub, mc MembershipChecker, pr PATResolver, resolveSlug
 	}
 
 	var userID string
-	if cookie, err := r.Cookie(auth.AuthCookieName); err == nil && cookie.Value != "" {
-		uid, errMsg := authenticateToken(cookie.Value, pr, r.Context())
-		if errMsg != "" {
-			http.Error(w, errMsg, http.StatusUnauthorized)
+	if cookie, err := r.Cookie(authCookieName); err == nil && cookie.Value != "" && sr != nil {
+		uid, ok := sr.ResolveSID(r.Context(), cookie.Value)
+		if !ok {
+			http.Error(w, `{"error":"invalid session"}`, http.StatusUnauthorized)
 			return
 		}
 		if !mc.IsMember(r.Context(), uid, workspaceID) {

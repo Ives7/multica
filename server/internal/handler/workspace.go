@@ -313,6 +313,9 @@ func (h *Handler) ListMembers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// MemberWithUserResponse is the join projection of member + user. Email
+// became *string when the user.email column went nullable in the Lark
+// migration — Lark accounts may have no email at all.
 type MemberWithUserResponse struct {
 	ID          string  `json:"id"`
 	WorkspaceID string  `json:"workspace_id"`
@@ -320,7 +323,7 @@ type MemberWithUserResponse struct {
 	Role        string  `json:"role"`
 	CreatedAt   string  `json:"created_at"`
 	Name        string  `json:"name"`
-	Email       string  `json:"email"`
+	Email       *string `json:"email"`
 	AvatarURL   *string `json:"avatar_url"`
 }
 
@@ -346,7 +349,7 @@ func (h *Handler) ListMembersWithUser(w http.ResponseWriter, r *http.Request) {
 			Role:        m.Role,
 			CreatedAt:   timestampToString(m.CreatedAt),
 			Name:        m.UserName,
-			Email:       m.UserEmail,
+			Email:       textToPtr(m.UserEmail),
 			AvatarURL:   textToPtr(m.UserAvatarUrl),
 		}
 	}
@@ -367,7 +370,7 @@ func memberWithUserResponse(member db.Member, user db.User) MemberWithUserRespon
 		Role:        member.Role,
 		CreatedAt:   timestampToString(member.CreatedAt),
 		Name:        user.Name,
-		Email:       user.Email,
+		Email:       textToPtr(user.Email),
 		AvatarURL:   textToPtr(user.AvatarUrl),
 	}
 }
@@ -386,78 +389,11 @@ func normalizeMemberRole(role string) (string, bool) {
 	}
 }
 
-func (h *Handler) CreateMember(w http.ResponseWriter, r *http.Request) {
-	workspaceID := workspaceIDFromURL(r, "id")
-	requester, ok := h.workspaceMember(w, r, workspaceID)
-	if !ok {
-		return
-	}
-
-	var req CreateMemberRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" {
-		writeError(w, http.StatusBadRequest, "email is required")
-		return
-	}
-
-	role, valid := normalizeMemberRole(req.Role)
-	if !valid {
-		writeError(w, http.StatusBadRequest, "invalid member role")
-		return
-	}
-	if role == "owner" && requester.Role != "owner" {
-		writeError(w, http.StatusForbidden, "insufficient permissions")
-		return
-	}
-
-	user, err := h.Queries.GetUserByEmail(r.Context(), email)
-	if err != nil {
-		if isNotFound(err) {
-			// Auto-create user with email so they can be invited before signing up
-			user, err = h.Queries.CreateUser(r.Context(), db.CreateUserParams{
-				Name:  email,
-				Email: email,
-			})
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to create user")
-				return
-			}
-		} else {
-			writeError(w, http.StatusInternalServerError, "failed to load user")
-			return
-		}
-	}
-
-	member, err := h.Queries.CreateMember(r.Context(), db.CreateMemberParams{
-		WorkspaceID: requester.WorkspaceID,
-		UserID:      user.ID,
-		Role:        role,
-	})
-	if err != nil {
-		if isUniqueViolation(err) {
-			writeError(w, http.StatusConflict, "user is already a member")
-			return
-		}
-		slog.Warn("create member failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID, "email", email)...)
-		writeError(w, http.StatusInternalServerError, "failed to create member")
-		return
-	}
-
-	slog.Info("member added", append(logger.RequestAttrs(r), "member_id", uuidToString(member.ID), "workspace_id", workspaceID, "email", email, "role", role)...)
-	userID := requestUserID(r)
-	eventPayload := map[string]any{"member": memberWithUserResponse(member, user)}
-	if ws, err := h.Queries.GetWorkspace(r.Context(), requester.WorkspaceID); err == nil {
-		eventPayload["workspace_name"] = ws.Name
-	}
-	h.publish(protocol.EventMemberAdded, uuidToString(requester.WorkspaceID), "member", userID, eventPayload)
-
-	writeJSON(w, http.StatusCreated, memberWithUserResponse(member, user))
-}
+// CreateMember was the legacy "instant-add by email" path. It was
+// replaced by CreateInvitation (POST /api/workspaces/{id}/members) and
+// the route stub was repointed to invitations long before this commit.
+// The function itself is removed because it relied on GetUserByEmail /
+// CreateUser-by-email, both removed alongside the email login flows.
 
 type UpdateMemberRequest struct {
 	Role string `json:"role"`
@@ -534,6 +470,14 @@ func (h *Handler) UpdateMember(w http.ResponseWriter, r *http.Request) {
 		"member": memberWithUserResponse(updatedMember, user),
 	})
 
+	// Permission change must take effect immediately — the user's
+	// existing sessions still carry the cached old role until next
+	// auth check, but we want to force a re-login so any in-flight
+	// requests with stale role context fail fast.
+	if h.SessionRevoker != nil {
+		h.SessionRevoker.Enqueue(uuidToString(updatedMember.UserID), "role-changed")
+	}
+
 	writeJSON(w, http.StatusOK, memberWithUserResponse(updatedMember, user))
 }
 
@@ -585,6 +529,14 @@ func (h *Handler) DeleteMember(w http.ResponseWriter, r *http.Request) {
 		"workspace_id": uuidToString(requester.WorkspaceID),
 		"user_id":      uuidToString(target.UserID),
 	})
+
+	// Removed user keeps any other workspace memberships, but their
+	// active sessions need to be invalidated to drop the membership
+	// cache: next request lands on Lark, post-login resolvePostAuthDestination
+	// routes them to a workspace they're still in.
+	if h.SessionRevoker != nil {
+		h.SessionRevoker.Enqueue(uuidToString(target.UserID), "member-removed")
+	}
 
 	w.WriteHeader(http.StatusNoContent)
 }

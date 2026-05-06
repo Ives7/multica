@@ -5,9 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@multica/core/auth";
 import { workspaceKeys } from "@multica/core/workspace/queries";
 import { clearWorkspaceStorage, defaultStorage } from "@multica/core/platform";
-import { paths } from "@multica/core/paths";
 import type { Workspace } from "@multica/core/types";
-import { useNavigation } from "../navigation";
 
 /**
  * Performs a complete logout: clears per-workspace client storage, legacy
@@ -25,7 +23,6 @@ import { useNavigation } from "../navigation";
 export function useLogout() {
   const queryClient = useQueryClient();
   const authLogout = useAuthStore((s) => s.logout);
-  const { push } = useNavigation();
 
   return useCallback(() => {
     // Clear workspace-scoped storage for every workspace this user has
@@ -54,10 +51,12 @@ export function useLogout() {
     queryClient.clear();
     authLogout();
 
-    // Navigate to /login explicitly. authLogout() clears state but doesn't
-    // move the URL — without this the caller might be on a workspace URL
-    // which renders null (layout gates on user) and leaves the user
-    // stuck on a blank page.
-    push(paths.login());
-  }, [queryClient, authLogout, push]);
+    // Hard navigate so the multica_auth + multica_csrf cookies that the
+    // server cleared on /auth/logout are reflected in document state,
+    // and so the next page load runs AuthBootstrap from a clean slate
+    // (which will redirect to /api/auth/lark/authorize).
+    if (typeof window !== "undefined") {
+      window.location.assign("/api/auth/lark/authorize");
+    }
+  }, [queryClient, authLogout]);
 }

@@ -229,17 +229,22 @@ func runAuthLoginBrowser(cmd *cobra.Command) error {
 	}
 	state := hex.EncodeToString(stateBytes)
 
-	loginURL := fmt.Sprintf("%s/login?cli_callback=%s&cli_state=%s", appURL, url.QueryEscape(callbackURL), url.QueryEscape(state))
+	// Browser lands on /auth/handoff (already authenticated via Lark sid
+	// cookie); the page mints a fresh PAT via /api/handoff/issue and
+	// hands the resulting NONCE — not the PAT itself — back to this
+	// callback. The CLI then redeems the nonce against the server to
+	// obtain the actual PAT, ensuring the long-lived credential never
+	// appears in any URL or browser history.
+	loginURL := fmt.Sprintf("%s/auth/handoff?cli_callback=%s&cli_state=%s", appURL, url.QueryEscape(callbackURL), url.QueryEscape(state))
 
-	// Channel to receive the JWT from the browser callback.
-	jwtCh := make(chan string, 1)
+	nonceCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
-		token := r.URL.Query().Get("token")
-		if token == "" {
-			http.Error(w, "missing token", http.StatusBadRequest)
+		nonce := r.URL.Query().Get("nonce")
+		if nonce == "" {
+			http.Error(w, "missing nonce", http.StatusBadRequest)
 			return
 		}
 		returnedState := r.URL.Query().Get("state")
@@ -249,7 +254,7 @@ func runAuthLoginBrowser(cmd *cobra.Command) error {
 		}
 		w.Header().Set("Content-Type", "text/html")
 		w.Write([]byte(callbackSuccessHTML))
-		jwtCh <- token
+		nonceCh <- nonce
 	})
 
 	srv := &http.Server{Handler: mux}
@@ -267,45 +272,41 @@ func runAuthLoginBrowser(cmd *cobra.Command) error {
 	}
 	fmt.Fprintf(os.Stderr, "If the browser didn't open, visit:\n  %s\n\nWaiting for authentication...\n", loginURL)
 
-	// Wait for the JWT from the callback (timeout 5 minutes).
-	var jwtToken string
+	// Wait for the nonce (timeout 5 minutes — accommodates slow Lark
+	// authentication, MFA challenges, etc.).
+	var nonce string
 	select {
-	case jwtToken = <-jwtCh:
+	case nonce = <-nonceCh:
 	case err := <-errCh:
 		return fmt.Errorf("local server error: %w", err)
 	case <-time.After(5 * time.Minute):
 		return fmt.Errorf("timed out waiting for authentication")
 	}
 
-	// Use the JWT to create a PAT via the existing API.
-	client := cli.NewAPIClient(serverURL, "", jwtToken)
-
+	// Redeem the nonce for a PAT. /api/handoff/redeem is public — the
+	// nonce IS the credential, and it's one-shot (Redis GETDEL).
+	redeemClient := cli.NewAPIClient(serverURL, "", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "unknown"
+	var redeemResp struct {
+		Token  string `json:"token"`
+		UserID string `json:"userId"`
 	}
-	patName := fmt.Sprintf("CLI (%s)", hostname)
-	expiresInDays := 90
-
-	var patResp struct {
-		Token string `json:"token"`
+	if err := redeemClient.PostJSON(ctx, "/api/handoff/redeem", map[string]any{
+		"nonce": nonce,
+	}, &redeemResp); err != nil {
+		return fmt.Errorf("failed to redeem handoff nonce: %w", err)
 	}
-	err = client.PostJSON(ctx, "/api/tokens", map[string]any{
-		"name":            patName,
-		"expires_in_days": expiresInDays,
-	}, &patResp)
-	if err != nil {
-		return fmt.Errorf("failed to create access token: %w", err)
+	if redeemResp.Token == "" {
+		return fmt.Errorf("handoff redeem returned empty token")
 	}
 
 	// Verify the PAT works.
-	patClient := cli.NewAPIClient(serverURL, "", patResp.Token)
+	patClient := cli.NewAPIClient(serverURL, "", redeemResp.Token)
 	var me struct {
-		Name  string `json:"name"`
-		Email string `json:"email"`
+		Name  string  `json:"name"`
+		Email *string `json:"email"`
 	}
 	if err := patClient.GetJSON(ctx, "/api/me", &me); err != nil {
 		return fmt.Errorf("token verification failed: %w", err)
@@ -316,14 +317,16 @@ func runAuthLoginBrowser(cmd *cobra.Command) error {
 	profile := resolveProfile(cmd)
 	cfg, _ := cli.LoadCLIConfigForProfile(profile)
 	cfg.WorkspaceID = ""
-	cfg.Token = patResp.Token
+	cfg.Token = redeemResp.Token
 	cfg.ServerURL = serverURL
 	cfg.AppURL = appURL
 	if err := cli.SaveCLIConfigForProfile(cfg, profile); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "Authenticated as %s (%s)\nToken saved to config.\n", me.Name, me.Email)
+	email := ""
+	if me.Email != nil { email = *me.Email }
+	fmt.Fprintf(os.Stderr, "Authenticated as %s (%s)\nToken saved to config.\n", me.Name, email)
 	return nil
 }
 
@@ -357,8 +360,8 @@ func runAuthLoginToken(cmd *cobra.Command, providedToken string) error {
 	defer cancel()
 
 	var me struct {
-		Name  string `json:"name"`
-		Email string `json:"email"`
+		Name  string  `json:"name"`
+		Email *string `json:"email"`
 	}
 	if err := client.GetJSON(ctx, "/api/me", &me); err != nil {
 		return fmt.Errorf("invalid token: %w", err)
@@ -373,7 +376,11 @@ func runAuthLoginToken(cmd *cobra.Command, providedToken string) error {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "Authenticated as %s (%s)\nToken saved to config.\n", me.Name, me.Email)
+	email := ""
+	if me.Email != nil {
+		email = *me.Email
+	}
+	fmt.Fprintf(os.Stderr, "Authenticated as %s (%s)\nToken saved to config.\n", me.Name, email)
 	return nil
 }
 
@@ -392,8 +399,8 @@ func runAuthStatus(cmd *cobra.Command, _ []string) error {
 	defer cancel()
 
 	var me struct {
-		Name  string `json:"name"`
-		Email string `json:"email"`
+		Name  string  `json:"name"`
+		Email *string `json:"email"`
 	}
 	if err := client.GetJSON(ctx, "/api/me", &me); err != nil {
 		fmt.Fprintf(os.Stderr, "Token is invalid or expired: %v\nRun 'multica login' to re-authenticate.\n", err)
@@ -405,7 +412,11 @@ func runAuthStatus(cmd *cobra.Command, _ []string) error {
 		prefix = prefix[:12] + "..."
 	}
 
-	fmt.Fprintf(os.Stderr, "Server:  %s\nUser:    %s (%s)\nToken:   %s\n", serverURL, me.Name, me.Email, prefix)
+	email := ""
+	if me.Email != nil {
+		email = *me.Email
+	}
+	fmt.Fprintf(os.Stderr, "Server:  %s\nUser:    %s (%s)\nToken:   %s\n", serverURL, me.Name, email, prefix)
 	return nil
 }
 

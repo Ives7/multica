@@ -16,11 +16,17 @@ import (
 )
 
 // InvitationResponse is the JSON shape returned for a workspace invitation.
+//
+// Email-related fields became nullable when multica's user authentication
+// migrated to Lark — `user.email` is no longer required (Lark accounts can
+// have no email at all), and `workspace_invitation.invitee_email` is now
+// optional too because invitations are forwarded as `/invite/<id>` links
+// (typically over Lark) rather than emailed.
 type InvitationResponse struct {
 	ID            string  `json:"id"`
 	WorkspaceID   string  `json:"workspace_id"`
 	InviterID     string  `json:"inviter_id"`
-	InviteeEmail  string  `json:"invitee_email"`
+	InviteeEmail  *string `json:"invitee_email"`
 	InviteeUserID *string `json:"invitee_user_id"`
 	Role          string  `json:"role"`
 	Status        string  `json:"status"`
@@ -28,9 +34,9 @@ type InvitationResponse struct {
 	UpdatedAt     string  `json:"updated_at"`
 	ExpiresAt     string  `json:"expires_at"`
 	// Enriched fields (present in list responses).
-	InviterName   string `json:"inviter_name,omitempty"`
-	InviterEmail  string `json:"inviter_email,omitempty"`
-	WorkspaceName string `json:"workspace_name,omitempty"`
+	InviterName   string  `json:"inviter_name,omitempty"`
+	InviterEmail  *string `json:"inviter_email,omitempty"`
+	WorkspaceName string  `json:"workspace_name,omitempty"`
 }
 
 func invitationToResponse(inv db.WorkspaceInvitation) InvitationResponse {
@@ -38,7 +44,7 @@ func invitationToResponse(inv db.WorkspaceInvitation) InvitationResponse {
 		ID:            uuidToString(inv.ID),
 		WorkspaceID:   uuidToString(inv.WorkspaceID),
 		InviterID:     uuidToString(inv.InviterID),
-		InviteeEmail:  inv.InviteeEmail,
+		InviteeEmail:  textToPtr(inv.InviteeEmail),
 		InviteeUserID: uuidToPtr(inv.InviteeUserID),
 		Role:          inv.Role,
 		Status:        inv.Status,
@@ -48,9 +54,14 @@ func invitationToResponse(inv db.WorkspaceInvitation) InvitationResponse {
 	}
 }
 
+// CreateMemberRequest carries the invitee email + role from the inviter
+// UI. Email is now optional — the UI displays the resulting
+// `/invite/<id>` link for manual forwarding when the invitee's address
+// isn't known.
+
 // ---------------------------------------------------------------------------
-// CreateInvitation replaces the old "instant-add" CreateMember flow.
-// POST /api/workspaces/{id}/members  (same endpoint, new behaviour)
+// CreateInvitation creates a pending invitation for a workspace.
+// POST /api/workspaces/{id}/members
 // ---------------------------------------------------------------------------
 
 func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
@@ -67,10 +78,10 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	email := strings.ToLower(strings.TrimSpace(req.Email))
-	if email == "" {
-		writeError(w, http.StatusBadRequest, "email is required")
-		return
-	}
+	// Email is now optional. When supplied, it's treated as informational
+	// only; the invitee accepts via the /invite/<id> link forwarded by
+	// the inviter (typically over Lark). When the column is NULL the
+	// uniqueness constraint (workspace_id, invitee_email) does not apply.
 
 	role, valid := normalizeMemberRole(req.Role)
 	if !valid {
@@ -82,52 +93,37 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if the user is already a member.
-	existingUser, err := h.Queries.GetUserByEmail(r.Context(), email)
-	if err == nil {
-		_, memberErr := h.Queries.GetMemberByUserAndWorkspace(r.Context(), db.GetMemberByUserAndWorkspaceParams{
-			UserID:      existingUser.ID,
-			WorkspaceID: requester.WorkspaceID,
-		})
-		if memberErr == nil {
-			writeError(w, http.StatusConflict, "user is already a member")
+	emailParam := pgtype.Text{}
+	if email != "" {
+		emailParam = pgtype.Text{String: email, Valid: true}
+
+		// Drop any past-due pending invitations to 'expired' first so a
+		// stale row can't block CreateInvitation below.
+		if err := h.Queries.ExpireStalePendingInvitations(r.Context(), db.ExpireStalePendingInvitationsParams{
+			WorkspaceID:  requester.WorkspaceID,
+			InviteeEmail: emailParam,
+		}); err != nil {
+			slog.Warn("expire stale invitations failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID, "email", email)...)
+			writeError(w, http.StatusInternalServerError, "failed to create invitation")
 			return
 		}
-	}
 
-	// Drop any past-due pending invitations to 'expired' first. The partial unique
-	// index idx_invitation_unique_pending only filters by status = 'pending', so a
-	// stale row would otherwise block CreateInvitation below — see issue #2055.
-	if err := h.Queries.ExpireStalePendingInvitations(r.Context(), db.ExpireStalePendingInvitationsParams{
-		WorkspaceID:  requester.WorkspaceID,
-		InviteeEmail: email,
-	}); err != nil {
-		slog.Warn("expire stale invitations failed", append(logger.RequestAttrs(r), "error", err, "workspace_id", workspaceID, "email", email)...)
-		writeError(w, http.StatusInternalServerError, "failed to create invitation")
-		return
-	}
-
-	// Check if there is still a live pending invitation.
-	_, err = h.Queries.GetPendingInvitationByEmail(r.Context(), db.GetPendingInvitationByEmailParams{
-		WorkspaceID:  requester.WorkspaceID,
-		InviteeEmail: email,
-	})
-	if err == nil {
-		writeError(w, http.StatusConflict, "invitation already pending for this email")
-		return
-	}
-
-	// Resolve invitee_user_id if the user already exists.
-	var inviteeUserID pgtype.UUID
-	if existingUser.ID.Valid {
-		inviteeUserID = existingUser.ID
+		// Check if there is still a live pending invitation for this email.
+		_, err := h.Queries.GetPendingInvitationByEmail(r.Context(), db.GetPendingInvitationByEmailParams{
+			WorkspaceID:  requester.WorkspaceID,
+			InviteeEmail: emailParam,
+		})
+		if err == nil {
+			writeError(w, http.StatusConflict, "invitation already pending for this email")
+			return
+		}
 	}
 
 	inv, err := h.Queries.CreateInvitation(r.Context(), db.CreateInvitationParams{
 		WorkspaceID:   requester.WorkspaceID,
 		InviterID:     requester.UserID,
-		InviteeEmail:  email,
-		InviteeUserID: inviteeUserID,
+		InviteeEmail:  emailParam,
+		InviteeUserID: pgtype.UUID{},
 		Role:          role,
 	})
 	if err != nil {
@@ -144,36 +140,25 @@ func (h *Handler) CreateInvitation(w http.ResponseWriter, r *http.Request) {
 
 	resp := invitationToResponse(inv)
 
-	// Notify the invitee in real time if they are a registered user.
+	// Notify the workspace in real time so the inviter's other tabs and
+	// any active workspace dashboards refresh their pending list.
 	userID := requestUserID(r)
 	eventPayload := map[string]any{"invitation": resp}
-	var workspaceName string
 	if ws, err := h.Queries.GetWorkspace(r.Context(), requester.WorkspaceID); err == nil {
-		workspaceName = ws.Name
 		eventPayload["workspace_name"] = ws.Name
 	}
 	h.publish(protocol.EventInvitationCreated, uuidToString(requester.WorkspaceID), "member", userID, eventPayload)
 
+	channel := "link"
+	if email != "" {
+		channel = "email-hint"
+	}
 	h.Analytics.Capture(analytics.TeamInviteSent(
 		uuidToString(requester.UserID),
 		uuidToString(requester.WorkspaceID),
 		email,
-		"email",
+		channel,
 	))
-
-	// Send invitation email (fire-and-forget).
-	if h.EmailService != nil && workspaceName != "" {
-		inviterName := email // fallback
-		if inviter, err := h.Queries.GetUser(r.Context(), requester.UserID); err == nil {
-			inviterName = inviter.Name
-		}
-		invID := uuidToString(inv.ID)
-		go func() {
-			if err := h.EmailService.SendInvitationEmail(email, inviterName, workspaceName, invID); err != nil {
-				slog.Warn("failed to send invitation email", "email", email, "error", err)
-			}
-		}()
-	}
 
 	writeJSON(w, http.StatusCreated, resp)
 }
@@ -202,7 +187,7 @@ func (h *Handler) ListWorkspaceInvitations(w http.ResponseWriter, r *http.Reques
 			ID:            uuidToString(row.ID),
 			WorkspaceID:   uuidToString(row.WorkspaceID),
 			InviterID:     uuidToString(row.InviterID),
-			InviteeEmail:  row.InviteeEmail,
+			InviteeEmail:  textToPtr(row.InviteeEmail),
 			InviteeUserID: uuidToPtr(row.InviteeUserID),
 			Role:          row.Role,
 			Status:        row.Status,
@@ -210,7 +195,7 @@ func (h *Handler) ListWorkspaceInvitations(w http.ResponseWriter, r *http.Reques
 			UpdatedAt:     timestampToString(row.UpdatedAt),
 			ExpiresAt:     timestampToString(row.ExpiresAt),
 			InviterName:   row.InviterName,
-			InviterEmail:  row.InviterEmail,
+			InviterEmail:  textToPtr(row.InviterEmail),
 		}
 	}
 
@@ -250,7 +235,7 @@ func (h *Handler) RevokeInvitation(w http.ResponseWriter, r *http.Request) {
 	userID := requestUserID(r)
 	h.publish(protocol.EventInvitationRevoked, uuidToString(workspaceUUID), "member", userID, map[string]any{
 		"invitation_id":   uuidToString(inv.ID),
-		"invitee_email":   inv.InviteeEmail,
+		"invitee_email":   textToPtr(inv.InviteeEmail),
 		"invitee_user_id": uuidToPtr(inv.InviteeUserID),
 	})
 
@@ -279,26 +264,36 @@ func (h *Handler) GetMyInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the invitation belongs to the current user.
 	user, err := h.Queries.GetUser(r.Context(), parseUUID(userID))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if strings.ToLower(user.Email) != inv.InviteeEmail && uuidToString(inv.InviteeUserID) != userID {
-		writeError(w, http.StatusForbidden, "invitation does not belong to you")
-		return
+
+	// Belongs-to check is more permissive now: link-style invitations
+	// have no email, so any authenticated user with the invitation_id
+	// can accept (it's a one-shot link the inviter forwards privately).
+	// When the invitation does carry an email, prefer matching it
+	// against the user's email — protects against a user with the
+	// link-by-leak from accepting an invite intended for someone else.
+	if inv.InviteeEmail.Valid {
+		userEmail := strings.ToLower(strings.TrimSpace(user.Email.String))
+		if userEmail == "" || userEmail != strings.ToLower(inv.InviteeEmail.String) {
+			if uuidToString(inv.InviteeUserID) != userID {
+				writeError(w, http.StatusForbidden, "invitation does not belong to you")
+				return
+			}
+		}
 	}
 
 	resp := invitationToResponse(inv)
 
-	// Enrich with workspace name and inviter name.
 	if ws, err := h.Queries.GetWorkspace(r.Context(), inv.WorkspaceID); err == nil {
 		resp.WorkspaceName = ws.Name
 	}
 	if inviter, err := h.Queries.GetUser(r.Context(), inv.InviterID); err == nil {
 		resp.InviterName = inviter.Name
-		resp.InviterEmail = inviter.Email
+		resp.InviterEmail = textToPtr(inviter.Email)
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -336,7 +331,7 @@ func (h *Handler) ListMyInvitations(w http.ResponseWriter, r *http.Request) {
 			ID:            uuidToString(row.ID),
 			WorkspaceID:   uuidToString(row.WorkspaceID),
 			InviterID:     uuidToString(row.InviterID),
-			InviteeEmail:  row.InviteeEmail,
+			InviteeEmail:  textToPtr(row.InviteeEmail),
 			InviteeUserID: uuidToPtr(row.InviteeUserID),
 			Role:          row.Role,
 			Status:        row.Status,
@@ -345,7 +340,7 @@ func (h *Handler) ListMyInvitations(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt:     timestampToString(row.ExpiresAt),
 			WorkspaceName: row.WorkspaceName,
 			InviterName:   row.InviterName,
-			InviterEmail:  row.InviterEmail,
+			InviterEmail:  textToPtr(row.InviterEmail),
 		}
 	}
 
@@ -374,13 +369,12 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the invitation belongs to the current user.
 	user, err := h.Queries.GetUser(r.Context(), parseUUID(userID))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if strings.ToLower(user.Email) != inv.InviteeEmail && uuidToString(inv.InviteeUserID) != userID {
+	if !invitationBelongsToUser(inv, user, userID) {
 		writeError(w, http.StatusForbidden, "invitation does not belong to you")
 		return
 	}
@@ -426,11 +420,6 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Accepting an invite is the physical event that "completes" onboarding for an
-	// invitee — atomic with CreateMember so the invariant
-	// "member row exists ↔ onboarded_at != null" cannot be violated.
-	// COALESCE in MarkUserOnboarded keeps this idempotent for users joining
-	// additional workspaces after their first.
 	if _, err := qtx.MarkUserOnboarded(r.Context(), user.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to mark user onboarded")
 		return
@@ -446,22 +435,17 @@ func (h *Handler) AcceptInvitation(w http.ResponseWriter, r *http.Request) {
 	wsID := uuidToString(accepted.WorkspaceID)
 	memberResp := memberWithUserResponse(member, user)
 
-	// Broadcast member:added so existing clients update their member lists.
 	eventPayload := map[string]any{"member": memberResp}
 	if ws, err := h.Queries.GetWorkspace(r.Context(), accepted.WorkspaceID); err == nil {
 		eventPayload["workspace_name"] = ws.Name
 	}
 	h.publish(protocol.EventMemberAdded, wsID, "member", userID, eventPayload)
 
-	// Notify the workspace about the acceptance.
 	h.publish(protocol.EventInvitationAccepted, wsID, "member", userID, map[string]any{
 		"invitation_id": uuidToString(accepted.ID),
 		"member":        memberResp,
 	})
 
-	// days_since_invite rounds down to whole days so the funnel segments
-	// "accepted same day" cleanly from "accepted later". inv.CreatedAt is
-	// the invitation row's insertion time so this is safe to compute here.
 	var daysSinceInvite int64
 	if inv.CreatedAt.Valid {
 		daysSinceInvite = int64(time.Since(inv.CreatedAt.Time).Hours() / 24)
@@ -497,13 +481,12 @@ func (h *Handler) DeclineInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the invitation belongs to the current user.
 	user, err := h.Queries.GetUser(r.Context(), parseUUID(userID))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load user")
 		return
 	}
-	if strings.ToLower(user.Email) != inv.InviteeEmail && uuidToString(inv.InviteeUserID) != userID {
+	if !invitationBelongsToUser(inv, user, userID) {
 		writeError(w, http.StatusForbidden, "invitation does not belong to you")
 		return
 	}
@@ -524,8 +507,29 @@ func (h *Handler) DeclineInvitation(w http.ResponseWriter, r *http.Request) {
 	wsID := uuidToString(declined.WorkspaceID)
 	h.publish(protocol.EventInvitationDeclined, wsID, "member", userID, map[string]any{
 		"invitation_id": uuidToString(declined.ID),
-		"invitee_email": declined.InviteeEmail,
+		"invitee_email": textToPtr(declined.InviteeEmail),
 	})
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// invitationBelongsToUser is the shared belongs-to check used by Get /
+// Accept / Decline. Three accept conditions, in order of preference:
+//   - inv.InviteeUserID matches the caller (set when admin pre-resolved
+//     the invitee via Lark contacts in a future iteration)
+//   - inv.InviteeEmail matches the user's email (case-insensitive)
+//   - inv.InviteeEmail is NULL (link-style invite) — any authenticated
+//     user holding the link can accept; the link itself is the bearer
+//     credential.
+func invitationBelongsToUser(inv db.WorkspaceInvitation, user db.User, userID string) bool {
+	if uuidToString(inv.InviteeUserID) == userID {
+		return true
+	}
+	if !inv.InviteeEmail.Valid {
+		return true
+	}
+	if !user.Email.Valid {
+		return false
+	}
+	return strings.EqualFold(user.Email.String, inv.InviteeEmail.String)
 }

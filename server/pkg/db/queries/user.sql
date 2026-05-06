@@ -2,13 +2,21 @@
 SELECT * FROM "user"
 WHERE id = $1;
 
--- name: GetUserByEmail :one
-SELECT * FROM "user"
-WHERE email = $1;
-
--- name: CreateUser :one
-INSERT INTO "user" (name, email, avatar_url)
-VALUES ($1, $2, $3)
+-- name: UpsertUserByUnionID :one
+-- Lark OAuth pipeline calls this once per callback. ON CONFLICT (union_id)
+-- updates name/avatar/email/tenant_key from the latest user_info — these
+-- can change in the Lark directory and we don't want stale copies. open_id
+-- is also refreshed because it can rotate when a user is moved between
+-- tenants. created_at is preserved by leaving it out of DO UPDATE.
+INSERT INTO "user" (name, email, avatar_url, union_id, open_id, tenant_key)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (union_id) DO UPDATE SET
+    name       = EXCLUDED.name,
+    email      = EXCLUDED.email,
+    avatar_url = EXCLUDED.avatar_url,
+    open_id    = EXCLUDED.open_id,
+    tenant_key = EXCLUDED.tenant_key,
+    updated_at = now()
 RETURNING *;
 
 -- name: UpdateUser :one

@@ -37,6 +37,18 @@ Multica is an AI-native task management platform — like Linear, but with AI ag
 - `packages/views/` — Shared business pages/components (zero next/* imports, zero react-router imports)
 - `packages/tsconfig/` — Shared TypeScript configuration
 
+### Authentication Architecture
+
+User authentication is **Lark (Feishu) OAuth + Redis-backed opaque sid sessions**. Key invariants:
+
+- Browser auth: `multica_auth` cookie carries an opaque sid (32 bytes base64url). Payload at `session:<sid>` in Redis (7-day sliding TTL). No JWT — sessions are server-revocable.
+- Native client auth (CLI / Desktop): long-lived PAT (`mul_<40-hex>`) only. PATs are issued via the **handoff nonce protocol** so the PAT never appears in any URL or browser history (web mints PAT → Redis nonce 60s TTL → CLI/desktop GETDEL via `/api/handoff/redeem`).
+- Daemon auth: `mdt_<40-hex>` daemon tokens, independent from sessions and PATs. The JWT fallback path was removed.
+- Frontend: global `<AuthBootstrap>` wraps the app — 401 → `window.location.assign('/api/auth/lark/authorize?next=<current>')` with a sessionStorage-backed circuit breaker (60s/2 redirects), then `/auth/error?code=LOGIN_LOOP`. 503 from session store → renders unavailable page (NEVER redirects, avoids feedback loop on Redis outage).
+- CSRF: `multica_csrf` cookie carries `hex(nonce).hex(HMAC(CSRF_SECRET, nonce || sid))`. The independent `CSRF_SECRET` (env, ≥32 bytes, fail-fast at boot) prevents subdomain-cookie injection from forging valid tokens.
+- Workspace member changes: `RemoveMember` / `UpdateMemberRole` enqueue an async `SessionRevoker` job that calls `DeleteAllForUser` so permission changes take effect on the next API call.
+- Bootstrap fail-fast: `LARK_APP_ID`, `LARK_APP_SECRET`, `LARK_REDIRECT_URI`, `ALLOWED_TENANT_KEYS` (empty = reject everyone), `CSRF_SECRET`, `REDIS_URL` are all required; the process refuses to start if any is missing.
+
 ### Key Architectural Decisions
 
 **Internal Packages pattern** — all shared packages export raw `.ts`/`.tsx` files (no pre-compilation). The consuming app's bundler compiles them directly. This gives zero-config HMR and instant go-to-definition.

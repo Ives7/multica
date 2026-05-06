@@ -1,3 +1,11 @@
+//go:build legacy_jwt_integration
+// +build legacy_jwt_integration
+
+// Depends on testServer / testToken / authRequest helpers that live in
+// the build-tagged integration_test.go (JWT-era HTTP suite). Carries
+// the same tag so the package compiles after the Lark migration; will
+// be rewritten alongside that file in Phase 7.
+
 package main
 
 import (

@@ -12,13 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
-	"github.com/multica-ai/multica/server/internal/auth"
 )
 
 const testWorkspaceID = "test-workspace"
 const testUserID = "test-user"
+const testPAT = "mul_test_pat_for_hub_tests"
 
 // mockMembershipChecker always returns true.
 type mockMembershipChecker struct{}
@@ -27,17 +26,20 @@ func (m *mockMembershipChecker) IsMember(_ context.Context, _, _ string) bool {
 	return true
 }
 
-func makeTestToken(t *testing.T) string {
-	t.Helper()
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"sub": testUserID,
-	})
-	signed, err := token.SignedString(auth.JWTSecret())
-	if err != nil {
-		t.Fatalf("failed to sign test JWT: %v", err)
+// mockPATResolver accepts the test PAT and returns testUserID. JWT auth
+// was removed alongside the email-login flows; the WS test setup
+// switched to the PAT path because that's the only path the hub still
+// supports for first-message auth.
+type mockPATResolver struct{}
+
+func (m *mockPATResolver) ResolveToken(_ context.Context, token string) (string, bool) {
+	if token == testPAT {
+		return testUserID, true
 	}
-	return signed
+	return "", false
 }
+
+func makeTestToken(_ *testing.T) string { return testPAT }
 
 func newTestHub(t *testing.T) (*Hub, *httptest.Server) {
 	t.Helper()
@@ -45,9 +47,10 @@ func newTestHub(t *testing.T) (*Hub, *httptest.Server) {
 	go hub.Run()
 
 	mc := &mockMembershipChecker{}
+	pr := &mockPATResolver{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		HandleWebSocket(hub, mc, nil, nil, w, r)
+		HandleWebSocket(hub, mc, pr, nil, nil, w, r)
 	})
 	server := httptest.NewServer(mux)
 	return hub, server

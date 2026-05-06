@@ -288,33 +288,53 @@ export class ApiClient {
   }
 
   // Auth
-  async sendCode(email: string): Promise<void> {
-    await this.fetch("/auth/send-code", {
-      method: "POST",
-      body: JSON.stringify({ email }),
-    });
-  }
-
-  async verifyCode(email: string, code: string): Promise<LoginResponse> {
-    return this.fetch("/auth/verify-code", {
-      method: "POST",
-      body: JSON.stringify({ email, code }),
-    });
-  }
-
-  async googleLogin(code: string, redirectUri: string): Promise<LoginResponse> {
-    return this.fetch("/auth/google", {
-      method: "POST",
-      body: JSON.stringify({ code, redirect_uri: redirectUri }),
-    });
-  }
-
   async logout(): Promise<void> {
     await this.fetch("/auth/logout", { method: "POST" });
   }
 
-  async issueCliToken(): Promise<{ token: string }> {
-    return this.fetch("/api/cli-token", { method: "POST" });
+  // Handoff: one-shot nonce protocol that funnels a freshly-minted PAT
+  // from the browser to the desktop app or CLI without ever exposing
+  // the PAT in a URL. issueHandoffNonce mints + stashes; redeemHandoffNonce
+  // claims (one-shot, GETDEL on the server side).
+  async issueHandoffNonce(kind: "desktop" | "cli"): Promise<{ nonce: string }> {
+    return this.fetch("/api/handoff/issue", {
+      method: "POST",
+      body: JSON.stringify({ kind }),
+    });
+  }
+
+  async redeemHandoffNonce(nonce: string): Promise<{ token: string; userId: string }> {
+    return this.fetch("/api/handoff/redeem", {
+      method: "POST",
+      body: JSON.stringify({ nonce }),
+    });
+  }
+
+  // Sessions (sid-backed). The full sid never leaves the server; the
+  // list returns only sid_prefix (8 chars). revokeSession matches by
+  // prefix scoped to the caller's user.
+  async listSessions(): Promise<{
+    sessions: Array<{
+      sid_prefix: string;
+      label: string;
+      ip: string;
+      user_agent: string;
+      created_at: string;
+      last_seen_at: string;
+      is_current: boolean;
+    }>;
+  }> {
+    return this.fetch("/api/me/sessions");
+  }
+
+  async revokeOtherSessions(): Promise<{ revoked: number }> {
+    return this.fetch("/api/me/sessions/revoke-others", { method: "POST" });
+  }
+
+  async revokeSession(sidPrefix: string): Promise<void> {
+    await this.fetch(`/api/me/sessions/${encodeURIComponent(sidPrefix)}`, {
+      method: "DELETE",
+    });
   }
 
   async getMe(): Promise<User> {

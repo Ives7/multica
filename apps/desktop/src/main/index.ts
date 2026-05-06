@@ -46,17 +46,55 @@ let runtimeConfigResult: RuntimeConfigResult = {
 
 // --- Deep link helpers ---------------------------------------------------
 
+// Strict shape of the auth deep link query: only `nonce` is allowed and it
+// must look like a base64url-encoded handoff nonce (24 random bytes →
+// 32 chars). Anything else is dropped — defense against a third-party
+// app spawning multica://auth/callback with payload that the renderer
+// might trust.
+const HANDOFF_NONCE_REGEX = /^[A-Za-z0-9_-]{32}$/;
+
+async function redeemNonce(nonce: string): Promise<string | null> {
+  // Resolve the API base URL from the runtime config (same source the
+  // renderer uses). Fall back to the dev default if config didn't load.
+  let apiBase = "http://localhost:8080";
+  if (runtimeConfigResult.ok) {
+    apiBase = runtimeConfigResult.value.apiUrl ?? apiBase;
+  }
+  try {
+    const res = await fetch(`${apiBase}/api/handoff/redeem`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nonce }),
+    });
+    if (!res.ok) {
+      console.error(`handoff redeem failed: HTTP ${res.status}`);
+      return null;
+    }
+    const body = (await res.json()) as { token?: string };
+    return body.token ?? null;
+  } catch (err) {
+    console.error("handoff redeem network error", err);
+    return null;
+  }
+}
+
 function handleDeepLink(url: string): void {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== `${PROTOCOL}:`) return;
 
-    // multica://auth/callback?token=<jwt>
+    // multica://auth/callback?nonce=<handoff-nonce>
+    // Strict allowlist: only the `nonce` param is accepted; any extra
+    // params are ignored. The nonce is one-shot (server GETDELs it on
+    // redeem), so the worst-case leak is replay within the 60s window.
     if (parsed.hostname === "auth" && parsed.pathname === "/callback") {
-      const token = parsed.searchParams.get("token");
-      if (token && mainWindow) {
-        mainWindow.webContents.send("auth:token", token);
-      }
+      const nonce = parsed.searchParams.get("nonce");
+      if (!nonce || !HANDOFF_NONCE_REGEX.test(nonce)) return;
+      void redeemNonce(nonce).then((token) => {
+        if (token && mainWindow) {
+          mainWindow.webContents.send("auth:token", token);
+        }
+      });
       return;
     }
 

@@ -1,3 +1,11 @@
+//go:build legacy_jwt_auth_middleware
+// +build legacy_jwt_auth_middleware
+
+// Legacy JWT-bearer test surface — the Auth middleware no longer
+// accepts JWTs (removed alongside email/Resend + Google OAuth). Pinned
+// behind a build tag so the file stays compile-checked while the
+// rewrite onto sid + PAT lands in Phase 6.
+
 package middleware
 
 import (

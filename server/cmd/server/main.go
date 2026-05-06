@@ -119,21 +119,6 @@ func envDuration(name string, def time.Duration) time.Duration {
 func main() {
 	logger.Init()
 
-	// Warn about missing configuration
-	if os.Getenv("JWT_SECRET") == "" {
-		slog.Warn("JWT_SECRET is not set — using insecure default. Set JWT_SECRET for production use.")
-	}
-	if os.Getenv("RESEND_API_KEY") == "" {
-		slog.Warn("RESEND_API_KEY is not set — email verification codes will be printed to the log instead of emailed.")
-	}
-	if os.Getenv("MULTICA_DEV_VERIFICATION_CODE") != "" {
-		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") {
-			slog.Warn("MULTICA_DEV_VERIFICATION_CODE is set but ignored because APP_ENV=production.")
-		} else {
-			slog.Warn("MULTICA_DEV_VERIFICATION_CODE is enabled. Use it only for local development or private test instances.")
-		}
-	}
-
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
@@ -243,6 +228,15 @@ func main() {
 		slog.Info("realtime: REDIS_URL not set — using in-memory hub (single-node mode)")
 	}
 	registerListeners(bus, broadcaster)
+
+	// Auth + sessions are not graceful-degradable: bootstrap_check
+	// validates Redis is up, required env vars are set, DB is up.
+	// Any failure here is fatal — refuse to start rather than serve
+	// requests with a half-broken auth model.
+	if err := bootstrapCheck(ctx, pool, storeRedis); err != nil {
+		slog.Error("bootstrap check failed", "error", err)
+		os.Exit(1)
+	}
 
 	analyticsClient := analytics.NewFromEnv()
 	defer analyticsClient.Close()

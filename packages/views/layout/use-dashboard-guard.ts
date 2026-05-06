@@ -5,7 +5,6 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigationStore } from "@multica/core/navigation";
 import { useAuthStore } from "@multica/core/auth";
 import {
-  paths,
   resolvePostAuthDestination,
   useCurrentWorkspace,
   useHasOnboarded,
@@ -50,7 +49,16 @@ export function useDashboardGuard() {
   useEffect(() => {
     if (isLoading) return;
     if (!user) {
-      replace(paths.login());
+      // AuthBootstrap is the canonical place to send unauthenticated
+      // users to /api/auth/lark/authorize. The dashboard guard fires
+      // even after AuthBootstrap completed (e.g. if a workspace-scoped
+      // request races with the global getMe), so we keep a hard
+      // navigation here as a defensive backstop. Same `next` semantics
+      // as AuthBootstrap so the user lands back where they were.
+      if (typeof window !== "undefined") {
+        const next = `${window.location.pathname}${window.location.search}`;
+        window.location.assign(`/api/auth/lark/authorize?next=${encodeURIComponent(next)}`);
+      }
       return;
     }
     if (!workspaceListFetched) return;

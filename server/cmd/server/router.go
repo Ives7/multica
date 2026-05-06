@@ -16,6 +16,8 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/analytics"
 	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/auth/lark"
+	"github.com/multica-ai/multica/server/internal/auth/session"
 	"github.com/multica-ai/multica/server/internal/daemonws"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/handler"
@@ -76,7 +78,6 @@ type RouterOptions struct {
 
 func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus, analyticsClient analytics.Client, rdb *redis.Client, opts RouterOptions) chi.Router {
 	queries := db.New(pool)
-	emailSvc := service.NewEmailService()
 	daemonHub := opts.DaemonHub
 	if daemonHub == nil {
 		daemonHub = daemonws.NewHub()
@@ -96,12 +97,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 	cfSigner := auth.NewCloudFrontSignerFromEnv()
 
-	signupConfig := handler.Config{
-		AllowSignup:         os.Getenv("ALLOW_SIGNUP") != "false",
-		AllowedEmails:       splitAndTrim(os.Getenv("ALLOWED_EMAILS")),
-		AllowedEmailDomains: splitAndTrim(os.Getenv("ALLOWED_EMAIL_DOMAINS")),
-	}
-	h := handler.New(queries, pool, hub, bus, emailSvc, store, cfSigner, analyticsClient, signupConfig, daemonHub)
+	h := handler.New(queries, pool, hub, bus, store, cfSigner, analyticsClient, handler.Config{}, daemonHub)
 	if opts.DaemonWakeup != nil {
 		h.TaskService.Wakeup = opts.DaemonWakeup
 	}
@@ -114,13 +110,30 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	}
 	// Auth caches: PAT cache is shared between the regular Auth middleware,
 	// the DaemonAuth fallback (mul_) path, and the revoke handler
-	// (invalidate). DaemonTokenCache backs the DaemonAuth mdt_ path. Both
-	// constructors return nil when rdb is nil — every consumer handles that
-	// as "no cache, always hit DB".
+	// (invalidate). DaemonTokenCache backs the DaemonAuth mdt_ path.
 	patCache := auth.NewPATCache(rdb)
 	daemonTokenCache := auth.NewDaemonTokenCache(rdb)
 	h.PATCache = patCache
 	h.DaemonTokenCache = daemonTokenCache
+
+	// Lark OAuth + sid sessions. bootstrap_check has already validated
+	// that LARK_APP_ID etc are set and that Redis is reachable, so we
+	// build the components unconditionally here.
+	larkClient := lark.NewClient(
+		os.Getenv("LARK_APP_ID"),
+		os.Getenv("LARK_APP_SECRET"),
+		os.Getenv("LARK_REDIRECT_URI"),
+		os.Getenv("LARK_OAUTH_DOMAIN"),
+		os.Getenv("LARK_OAUTH_SCOPES"),
+	)
+	sessionStore := session.NewStore(rdb)
+	larkState := lark.NewStateService(rdb)
+	h.SessionStore = sessionStore
+	h.LarkClient = larkClient
+	h.LarkState = larkState
+	h.LarkPipeline = lark.NewPipeline(larkClient, queries)
+	h.HandoffStore = handler.NewHandoffStore(rdb)
+	h.SessionRevoker = service.NewSessionRevoker(sessionStore)
 
 	// Empty-claim cache: lets the daemon poll path skip a Postgres
 	// scan when a recent check confirmed the runtime had no queued
@@ -176,6 +189,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// WebSocket
 	mc := &membershipChecker{queries: queries}
 	pr := &patResolver{queries: queries, cache: patCache}
+	sr := &sessionResolver{store: sessionStore}
 	slugResolver := realtime.SlugResolver(func(ctx context.Context, slug string) (string, error) {
 		ws, err := queries.GetWorkspaceBySlug(ctx, slug)
 		if err != nil {
@@ -184,7 +198,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		return util.UUIDToString(ws.ID), nil
 	})
 	r.Get("/ws", func(w http.ResponseWriter, r *http.Request) {
-		realtime.HandleWebSocket(hub, mc, pr, slugResolver, w, r)
+		realtime.HandleWebSocket(hub, mc, pr, sr, slugResolver, w, r)
 	})
 
 	// Local file serving (when using local storage)
@@ -195,11 +209,19 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		})
 	}
 
-	// Auth (public)
-	r.Post("/auth/send-code", h.SendCode)
-	r.Post("/auth/verify-code", h.VerifyCode)
-	r.Post("/auth/google", h.GoogleLogin)
+	// Auth (public). Logout is technically authenticated via the
+	// session cookie, but we keep it here so a stale-cookie client
+	// can still POST and clear server-side without a 401 round-trip.
 	r.Post("/auth/logout", h.Logout)
+
+	// Lark OAuth round-trip. Both endpoints are public (state cookie +
+	// Redis state both verify the round-trip).
+	r.Get("/auth/lark/authorize", h.LarkAuthorize)
+	r.Get("/auth/lark/callback", h.LarkCallback)
+
+	// Handoff redeem is public — the nonce IS the credential. Issue
+	// requires a real session, so it lives in the protected group.
+	r.Post("/api/handoff/redeem", h.HandoffRedeem)
 
 	// Public API
 	r.Get("/api/config", h.GetConfig)
@@ -238,7 +260,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 	// Protected API routes
 	r.Group(func(r chi.Router) {
-		r.Use(middleware.Auth(queries, patCache))
+		r.Use(middleware.Auth(queries, patCache, sessionStore))
 		r.Use(middleware.RefreshCloudFrontCookies(cfSigner))
 
 		// --- User-scoped routes (no workspace context required) ---
@@ -249,9 +271,18 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.Post("/api/me/onboarding/cloud-waitlist", h.JoinCloudWaitlist)
 		r.Post("/api/me/starter-content/import", h.ImportStarterContent)
 		r.Post("/api/me/starter-content/dismiss", h.DismissStarterContent)
-		r.Post("/api/cli-token", h.IssueCliToken)
 		r.Post("/api/upload-file", h.UploadFile)
 		r.Post("/api/feedback", h.CreateFeedback)
+
+		// Session management (sid-backed). The web app's
+		// /settings/sessions page calls these.
+		r.Get("/api/me/sessions", h.ListMySessions)
+		r.Post("/api/me/sessions/revoke-others", h.RevokeOtherSessions)
+		r.Delete("/api/me/sessions/{sidPrefix}", h.RevokeMySession)
+
+		// Handoff issue mints a PAT for the current sid. Public
+		// /redeem (above) consumes the resulting nonce.
+		r.Post("/api/handoff/issue", h.HandoffIssueNonce)
 
 		r.Route("/api/workspaces", func(r chi.Router) {
 			r.Get("/", h.ListWorkspaces)
@@ -524,6 +555,29 @@ func (mc *membershipChecker) IsMember(ctx context.Context, userID, workspaceID s
 	return err == nil
 }
 
+// sessionResolver implements realtime.SessionResolver. WS upgrade with a
+// session cookie hits this; misses (sid not in store / expired / Redis
+// down) all collapse to ok=false → 401 from HandleWebSocket. The cookie
+// path is purely defensive — for browsers that arrive at /ws with the
+// auth cookie present but without first sending an auth message.
+type sessionResolver struct {
+	store *session.Store
+}
+
+func (s *sessionResolver) ResolveSID(ctx context.Context, sid string) (string, bool) {
+	if s == nil || s.store == nil {
+		return "", false
+	}
+	if !session.SIDRegex.MatchString(sid) {
+		return "", false
+	}
+	payload, err := s.store.Get(ctx, sid)
+	if err != nil {
+		return "", false
+	}
+	return payload.UserID, true
+}
+
 // patResolver implements realtime.PATResolver using database queries.
 // patCache is shared with the Auth and DaemonAuth middlewares so a token
 // revoke through any path invalidates the cache for all of them. Nil
@@ -567,17 +621,3 @@ func parseUUID(s string) pgtype.UUID {
 	return util.MustParseUUID(s)
 }
 
-func splitAndTrim(s string) []string {
-	if s == "" {
-		return nil
-	}
-	parts := strings.Split(s, ",")
-	res := make([]string, 0, len(parts))
-	for _, p := range parts {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			res = append(res, trimmed)
-		}
-	}
-	return res
-}

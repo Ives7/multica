@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -13,10 +14,14 @@ import (
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
+// PersonalAccessTokenResponse is the safe-to-list projection. The raw
+// token never appears here — it's only on CreatePATResponse and only
+// returned once, at creation.
 type PersonalAccessTokenResponse struct {
 	ID         string  `json:"id"`
 	Name       string  `json:"name"`
 	Prefix     string  `json:"token_prefix"`
+	DeviceKind *string `json:"device_kind"`
 	ExpiresAt  *string `json:"expires_at"`
 	LastUsedAt *string `json:"last_used_at"`
 	CreatedAt  string  `json:"created_at"`
@@ -32,15 +37,21 @@ func patToResponse(pat db.PersonalAccessToken) PersonalAccessTokenResponse {
 		ID:         uuidToString(pat.ID),
 		Name:       pat.Name,
 		Prefix:     pat.TokenPrefix,
+		DeviceKind: textToPtr(pat.DeviceKind),
 		ExpiresAt:  timestampToPtr(pat.ExpiresAt),
 		LastUsedAt: timestampToPtr(pat.LastUsedAt),
 		CreatedAt:  timestampToString(pat.CreatedAt),
 	}
 }
 
+// CreatePATRequest is the body of POST /api/tokens. DeviceKind is
+// optional: web settings UI omits it, /api/handoff/issue sets it to
+// "desktop" or "cli" so /settings/tokens can group device-issued
+// tokens and offer a "revoke this device" affordance.
 type CreatePATRequest struct {
-	Name          string `json:"name"`
-	ExpiresInDays *int   `json:"expires_in_days"`
+	Name          string  `json:"name"`
+	ExpiresInDays *int    `json:"expires_in_days"`
+	DeviceKind    *string `json:"device_kind"`
 }
 
 func (h *Handler) CreatePersonalAccessToken(w http.ResponseWriter, r *http.Request) {
@@ -78,12 +89,21 @@ func (h *Handler) CreatePersonalAccessToken(w http.ResponseWriter, r *http.Reque
 		prefix = prefix[:12]
 	}
 
+	var deviceKind pgtype.Text
+	if req.DeviceKind != nil {
+		v := strings.ToLower(strings.TrimSpace(*req.DeviceKind))
+		if v == "desktop" || v == "cli" {
+			deviceKind = pgtype.Text{String: v, Valid: true}
+		}
+	}
+
 	pat, err := h.Queries.CreatePersonalAccessToken(r.Context(), db.CreatePersonalAccessTokenParams{
 		UserID:      parseUUID(userID),
 		Name:        req.Name,
 		TokenHash:   auth.HashToken(rawToken),
 		TokenPrefix: prefix,
 		ExpiresAt:   expiresAt,
+		DeviceKind:  deviceKind,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to create token")

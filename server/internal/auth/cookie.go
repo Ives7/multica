@@ -16,12 +16,20 @@ import (
 )
 
 const (
-	AuthCookieName   = "multica_auth"
-	CSRFCookieName   = "multica_csrf"
-	authCookieMaxAge = 30 * 24 * 60 * 60 // 30 days in seconds
+	AuthCookieName       = "multica_auth"
+	CSRFCookieName       = "multica_csrf"
+	OAuthStateCookieName = "multica_oauth_state"
+	// session cookie max-age is left to the caller of SetAuthCookies —
+	// we want it to mirror SESSION_TTL_SECONDS in Redis, but the auth
+	// package has no Redis dependency, so the controller passes maxAge
+	// in.
 )
 
-var ipCookieDomainWarnOnce sync.Once
+var (
+	ipCookieDomainWarnOnce sync.Once
+	csrfSecretOnce         sync.Once
+	csrfSecretBytes        []byte
+)
 
 // cookieDomain returns the trimmed COOKIE_DOMAIN env value, or "" if it looks
 // like an IP address. RFC 6265 §4.1.2.3 forbids IP literals in the cookie
@@ -32,8 +40,6 @@ func cookieDomain() string {
 	if raw == "" {
 		return ""
 	}
-	// A leading dot ("." for subdomain matching) is legal syntax but doesn't
-	// change whether the remainder is an IP literal.
 	if ip := net.ParseIP(strings.TrimPrefix(raw, ".")); ip != nil {
 		ipCookieDomainWarnOnce.Do(func() {
 			slog.Warn(
@@ -62,62 +68,109 @@ func isSecureCookie() bool {
 	return strings.EqualFold(u.Scheme, "https")
 }
 
-// generateCSRFToken creates a CSRF token bound to the auth token via HMAC.
-// Format: hex(nonce) + "." + hex(HMAC-SHA256(nonce, authToken)).
-// This ensures an attacker who can write cookies on a subdomain cannot forge
-// a valid CSRF token without knowing the auth token.
-func generateCSRFToken(authToken string) (string, error) {
+// csrfSecret returns the bytes of CSRF_SECRET. Lazy-loaded once because
+// bootstrap_check has already validated it's >=32 bytes at startup.
+// Using a separate secret (instead of the sid itself) means that even if
+// the CSRF cookie leaks, an attacker cannot reverse-engineer the sid;
+// HMAC's one-way property protects against that direction.
+func csrfSecret() []byte {
+	csrfSecretOnce.Do(func() {
+		raw := strings.TrimSpace(os.Getenv("CSRF_SECRET"))
+		csrfSecretBytes = []byte(raw)
+	})
+	return csrfSecretBytes
+}
+
+// generateCSRFToken creates a CSRF token bound to the sid via HMAC over
+// the CSRF_SECRET key.
+//
+// Format: hex(nonce) + "." + hex(HMAC-SHA256(CSRF_SECRET, nonce || sid))
+//
+// Why HMAC over CSRF_SECRET (not the sid)? An attacker who can write a
+// cookie on a sibling subdomain (when COOKIE_DOMAIN is set) can plant a
+// fake auth + csrf cookie pair. Binding the HMAC to a server-side secret
+// the attacker can never see ensures forging a valid (auth, csrf) pair
+// requires knowing both the sid AND the secret.
+func generateCSRFToken(sid string) (string, error) {
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
 	nonceHex := hex.EncodeToString(nonce)
 
-	mac := hmac.New(sha256.New, []byte(authToken))
+	mac := hmac.New(sha256.New, csrfSecret())
 	mac.Write(nonce)
+	mac.Write([]byte(sid))
 	sig := hex.EncodeToString(mac.Sum(nil))
 
 	return nonceHex + "." + sig, nil
 }
 
-// SetAuthCookies sets the HttpOnly auth cookie and the readable CSRF cookie on the response.
-func SetAuthCookies(w http.ResponseWriter, token string) error {
+// SetAuthCookies installs the multica_auth (HttpOnly opaque sid) and
+// multica_csrf (readable HMAC) cookies. maxAge mirrors the Redis
+// session TTL — the controller calls this from the Lark callback after
+// session.Create and passes session.Store.TTL().
+func SetAuthCookies(w http.ResponseWriter, sid string, maxAge time.Duration) error {
 	secure := isSecureCookie()
 	domain := cookieDomain()
+	expires := time.Now().Add(maxAge)
+	maxAgeSeconds := int(maxAge / time.Second)
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     AuthCookieName,
-		Value:    token,
+		Value:    sid,
 		Path:     "/",
 		Domain:   domain,
-		MaxAge:   authCookieMaxAge,
-		Expires:  time.Now().Add(30 * 24 * time.Hour),
+		MaxAge:   maxAgeSeconds,
+		Expires:  expires,
 		HttpOnly: true,
 		Secure:   secure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode, // Lax so the OAuth callback redirect carries the cookie.
 	})
 
-	csrfToken, err := generateCSRFToken(token)
+	csrfToken, err := generateCSRFToken(sid)
 	if err != nil {
 		return err
 	}
-
 	http.SetCookie(w, &http.Cookie{
 		Name:     CSRFCookieName,
 		Value:    csrfToken,
 		Path:     "/",
 		Domain:   domain,
-		MaxAge:   authCookieMaxAge,
-		Expires:  time.Now().Add(30 * 24 * time.Hour),
+		MaxAge:   maxAgeSeconds,
+		Expires:  expires,
 		HttpOnly: false,
 		Secure:   secure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	})
 
 	return nil
 }
 
-// ClearAuthCookies removes the auth and CSRF cookies.
+// SetOAuthStateCookie sets the short-lived multica_oauth_state cookie.
+// The state value is also persisted in Redis; the cookie binds the
+// callback verification to the same browser that initiated the flow.
+// Path scoped to /api/auth/lark so the cookie isn't sent on every
+// request — it has no business outside the OAuth round-trip.
+func SetOAuthStateCookie(w http.ResponseWriter, state string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     OAuthStateCookieName,
+		Value:    state,
+		Path:     "/api/auth/lark",
+		MaxAge:   300,
+		HttpOnly: true,
+		Secure:   isSecureCookie(),
+		// Lax instead of Strict — passport.feishu.cn issues a 302 back
+		// to /api/auth/lark/callback, which is a top-level navigation
+		// from a different origin. Strict drops the cookie on that
+		// navigation; Lax preserves it.
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearAuthCookies removes the auth and CSRF cookies. The OAuth state
+// cookie is short-lived enough that we don't bother explicitly clearing
+// it.
 func ClearAuthCookies(w http.ResponseWriter) {
 	domain := cookieDomain()
 	secure := isSecureCookie()
@@ -131,7 +184,7 @@ func ClearAuthCookies(w http.ResponseWriter) {
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
 		Secure:   secure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	})
 
 	http.SetCookie(w, &http.Cookie{
@@ -143,14 +196,14 @@ func ClearAuthCookies(w http.ResponseWriter) {
 		Expires:  time.Unix(0, 0),
 		HttpOnly: false,
 		Secure:   secure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	})
 }
 
-// ValidateCSRF checks the X-CSRF-Token header against the auth cookie.
-// The CSRF token is HMAC-signed with the auth token, so the server verifies
-// the signature rather than simply comparing cookie == header.
-// Returns true if validation passes (including for safe methods that don't need CSRF).
+// ValidateCSRF checks the X-CSRF-Token header against the sid in the
+// auth cookie. The CSRF token is HMAC(CSRF_SECRET, nonce || sid), so we
+// recompute the HMAC and constant-time compare. Returns true for safe
+// methods (no CSRF needed).
 func ValidateCSRF(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -182,7 +235,8 @@ func ValidateCSRF(r *http.Request) bool {
 		return false
 	}
 
-	mac := hmac.New(sha256.New, []byte(authCookie.Value))
+	mac := hmac.New(sha256.New, csrfSecret())
 	mac.Write(nonce)
+	mac.Write([]byte(authCookie.Value))
 	return hmac.Equal(mac.Sum(nil), expectedSig)
 }

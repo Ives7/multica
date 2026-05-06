@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/multica-ai/multica/server/internal/auth"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -25,7 +24,6 @@ const (
 const (
 	DaemonAuthPathDaemonToken = "daemon_token"
 	DaemonAuthPathPAT         = "pat"
-	DaemonAuthPathJWT         = "jwt"
 )
 
 // DaemonWorkspaceIDFromContext returns the workspace ID set by DaemonAuth middleware.
@@ -41,7 +39,7 @@ func DaemonIDFromContext(ctx context.Context) string {
 }
 
 // DaemonAuthPathFromContext returns which token kind authenticated this
-// request — "daemon_token", "pat", or "jwt" — for telemetry. Empty when the
+// request — "daemon_token" or "pat" — for telemetry. Empty when the
 // request did not pass through DaemonAuth.
 func DaemonAuthPathFromContext(ctx context.Context) string {
 	p, _ := ctx.Value(ctxKeyDaemonAuthPath).(string)
@@ -58,17 +56,11 @@ func WithDaemonContext(ctx context.Context, workspaceID, daemonID string) contex
 }
 
 // DaemonAuth validates daemon auth tokens (mdt_ prefix) or falls back to
-// JWT/PAT validation for backward compatibility with daemons that
-// authenticate via user tokens.
+// PAT validation (mul_) for daemons running under a user identity.
 //
-// Both caches are optional. When non-nil:
-//   - daemonCache short-circuits the daemon_token DB lookup on the mdt_ path
-//   - patCache short-circuits the PAT DB lookup AND the last_used_at update
-//     on the mul_ fallback path. This is the same cache shared with the
-//     regular Auth middleware, so a single hot PAT used by both human CLI
-//     and a daemon converges on one DB round-trip per AuthCacheTTL window.
-//
-// Cache misses fall back to the original DB-backed behavior.
+// JWT fallback was removed alongside the JWT issuance path; daemons now
+// authenticate exclusively with mdt_ or mul_ tokens. The remaining two
+// caches are optional — both nil-safe degrade to direct DB lookups.
 func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.DaemonTokenCache) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -113,8 +105,6 @@ func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.
 					WorkspaceID: uuidToString(dt.WorkspaceID),
 					DaemonID:    dt.DaemonID,
 				}
-				// daemon_token.expires_at is NOT NULL; pgtype Valid is true
-				// in normal operation, but defend against zero just in case.
 				var expiresAt time.Time
 				if dt.ExpiresAt.Valid {
 					expiresAt = dt.ExpiresAt.Time
@@ -159,8 +149,6 @@ func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.
 				}
 				patCache.Set(r.Context(), hash, userID, auth.TTLForExpiry(time.Now(), expiresAt))
 
-				// Cache miss = first request in this TTL window. Refresh
-				// last_used_at; subsequent hits skip the write entirely.
 				go queries.UpdatePersonalAccessTokenLastUsed(context.Background(), pat.ID)
 
 				ctx := context.WithValue(r.Context(), ctxKeyDaemonAuthPath, DaemonAuthPathPAT)
@@ -168,32 +156,8 @@ func DaemonAuth(queries *db.Queries, patCache *auth.PATCache, daemonCache *auth.
 				return
 			}
 
-			// Fallback: JWT tokens.
-			token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
-				if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-					return nil, jwt.ErrSignatureInvalid
-				}
-				return auth.JWTSecret(), nil
-			})
-			if err != nil || !token.Valid {
-				slog.Warn("daemon_auth: invalid token", "path", r.URL.Path, "error", err)
-				writeError(w, http.StatusUnauthorized, "invalid token")
-				return
-			}
-
-			claims, ok := token.Claims.(jwt.MapClaims)
-			if !ok {
-				writeError(w, http.StatusUnauthorized, "invalid claims")
-				return
-			}
-			sub, ok := claims["sub"].(string)
-			if !ok || strings.TrimSpace(sub) == "" {
-				writeError(w, http.StatusUnauthorized, "invalid claims")
-				return
-			}
-			r.Header.Set("X-User-ID", sub)
-			ctx := context.WithValue(r.Context(), ctxKeyDaemonAuthPath, DaemonAuthPathJWT)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			slog.Warn("daemon_auth: unsupported token prefix", "path", r.URL.Path)
+			writeError(w, http.StatusUnauthorized, "invalid token")
 		})
 	}
 }
