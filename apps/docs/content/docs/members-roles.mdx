@@ -27,15 +27,14 @@ Agent visibility comes in two flavors: "workspace" and "private." Private agents
 
 ## Inviting a new member
 
-Multica invites new members by email:
+Multica invites new members with a unique invitation link:
 
-1. On the workspace settings page, click **Invite member**, enter the email, and pick a role.
-2. Multica sends an invitation email containing a unique link.
-3. The recipient clicks the link, logs in (or signs up), and **accepts the invitation** to join the workspace.
+1. On the workspace settings page, click **Invite member** and pick a role.
+2. Copy the generated invitation link.
+3. Send it to the person through your normal channel.
+4. The recipient opens the link, signs in with Lark / Feishu, and **accepts the invitation** to join the workspace.
 
-The invited email **does not need to be registered with Multica in advance** — if no account exists, one is created when the invitation is accepted.
-
-If the invitation email fails to deliver (wrong address, mail service hiccup), the invitation record is still retained; you can resend the email from workspace settings, or share the invitation link through another channel.
+The recipient does not need a Multica account in advance. If their Lark tenant is allowed by the instance's auth configuration, Multica creates or updates their user record during sign-in.
 
 Invitations are **valid for 7 days**. After that, clicking the link shows an "expired" message, and the inviter needs to send a new one.
 

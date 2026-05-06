@@ -1,128 +1,158 @@
 ---
-title: 登录与注册配置
-description: 配 Email 验证码登录、Google OAuth、注册白名单和本地测试验证码。
+title: Lark 登录与 session 配置
+description: 配置 Lark OAuth、租户白名单、Redis 浏览器 session、CSRF 和原生客户端 handoff。
 ---
 
 import { Callout } from "fumadocs-ui/components/callout";
 import { Mermaid } from "@/components/mermaid";
 
-Multica 支持两种登录方式：**Email + 验证码**（默认）和 **Google OAuth**（可选）。登录成功后 server 签发一个 30 天有效期的 JWT cookie。这一页讲怎么配、怎么限制谁能注册、以及本地测试验证码怎么安全使用。
+Multica 的用户登录使用 **Lark / 飞书 OAuth**。浏览器 session 是 Redis 后端的 opaque `sid` cookie；CLI 和桌面端通过一次性 handoff nonce 拿个人访问令牌。现在没有 Email 验证码流程、没有 Resend 依赖、没有 Google OAuth 按钮，也没有浏览器 JWT cookie。
 
-上面用到的环境变量的清单见 [环境变量](/environment-variables)；token 怎么用、生命周期细节见 [认证与令牌](/auth-tokens)。
+环境变量完整清单见 [环境变量](/environment-variables)。PAT 和 daemon token 的用法见 [认证与令牌](/auth-tokens)。
 
-## Email + 验证码登录怎么工作
+## 必填配置
 
-用户在登录页输邮箱 → server 发 6 位验证码 → 用户填回 → server 验证 → 签发 JWT cookie。是标准流程。需要 [Resend](https://resend.com/) 作为邮件发送服务：
-
-1. 在 Resend 建账号、验证你的域名
-2. 创建 API key
-3. 设环境变量：
-
-    ```bash
-    RESEND_API_KEY=re_xxxxxxxxxxxxxxxx
-    RESEND_FROM_EMAIL=noreply@yourdomain.com  # 必须是 Resend 已验证的域名
-    ```
-
-4. 重启 server
-
-**不配 `RESEND_API_KEY` 的后果**：server 不报错，但**所有本该发出去的邮件只打到 server 的 stdout**。本地开发方便（你从日志抄验证码），生产环境等于黑洞。
-
-## 固定本地测试验证码
-
-<Callout type="warning">
-**不要在公网可访问实例上启用固定验证码。**
-
-旧版「非 production 默认接受 `888888`」的行为已经移除。除非你显式配置，否则输入 `888888` 会和普通错误验证码一样被拒绝。
-
-不配 Resend 的本地开发，应使用 server 日志里打印的随机验证码。如果你需要确定性的本地/私有自动化测试，可以把 `MULTICA_DEV_VERIFICATION_CODE` 设成一个 6 位数字，比如 `888888`，并保持 `APP_ENV` 为非 production：
+任何 auth 关键依赖缺失时，server 会在启动阶段 fail fast。自部署前先设置：
 
 ```bash
-APP_ENV=development
-MULTICA_DEV_VERIFICATION_CODE=888888
+LARK_APP_ID=cli_xxxxxxxxxxxxx
+LARK_APP_SECRET=xxxxxxxxxxxxxxxx
+LARK_REDIRECT_URI=https://multica.yourdomain.com/api/auth/lark/callback
+ALLOWED_TENANT_KEYS=tenant_key_1,tenant_key_2
+CSRF_SECRET=<at-least-32-bytes>
+REDIS_URL=redis://localhost:6379
+FRONTEND_ORIGIN=https://multica.yourdomain.com
+APP_ENV=production
 ```
 
-`APP_ENV=production` 时这个快捷码会被忽略。
-</Callout>
+生成 `CSRF_SECRET`：
 
-生产部署应保持 `MULTICA_DEV_VERIFICATION_CODE` 为空，并设置 `APP_ENV=production`。如果你用 `make selfhost` / `docker-compose.selfhost.yml` 自部署，`APP_ENV` 默认就是 `production`。
-
-## 怎么配 Google OAuth
-
-可选。不配就只有 Email + 验证码登录；配了后登录页会多出「用 Google 登录」按钮。
-
-1. 去 [Google Cloud Console](https://console.cloud.google.com/) 创建一个 OAuth 2.0 client
-2. **授权的回调 URI**（Authorized redirect URIs）填你的 Multica 前端地址加 `/auth/callback`，例如：
-
-    ```text
-    https://multica.yourdomain.com/auth/callback
-    ```
-
-3. 拿到 client ID 和 client secret 后设三个环境变量：
-
-    ```bash
-    GOOGLE_CLIENT_ID=xxxxx.apps.googleusercontent.com
-    GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxxxxxxxxx
-    GOOGLE_REDIRECT_URI=https://multica.yourdomain.com/auth/callback
-    ```
-
-4. 重启 server。
-
-**热生效**：前端通过 `/api/config` 运行时读这些配置——改完只要重启 server，前端不用重建镜像、不用重新部署。
+```bash
+openssl rand -hex 32
+```
 
 <Callout type="warning">
-**回调 URI 在 Google Console 和 `GOOGLE_REDIRECT_URI` 两处必须完全一致**，包括协议（`http` vs `https`）、尾部斜杠、端口。不一致 Google 会拒绝整个 OAuth 流程，用户看到的错误是 `redirect_uri_mismatch`。
+**`ALLOWED_TENANT_KEYS` 是 fail-closed。** 空值意味着任何人都不能登录。启动检查会拒绝空值，避免实例看似健康、但每个 OAuth callback 都被挡住。
 </Callout>
 
-## 怎么限制谁能注册
+## 创建 Lark 应用
 
-三层环境变量按优先级组合：
+1. 打开 [Lark / 飞书开放平台](https://open.feishu.cn/)，创建一个自建应用。
+2. 把应用凭证填进 `LARK_APP_ID` 和 `LARK_APP_SECRET`。
+3. 在应用安全设置里添加准确的 redirect URL：
+
+    ```text
+    https://multica.yourdomain.com/api/auth/lark/callback
+    ```
+
+4. `LARK_REDIRECT_URI` 设置成同一个值。
+5. 选择 API 域名：
+
+    ```bash
+    LARK_OAUTH_DOMAIN=https://open.feishu.cn       # 中国区 / 飞书
+    # 或
+    LARK_OAUTH_DOMAIN=https://open.larksuite.com  # 国际区 / Lark
+    ```
+
+6. 没扩展集成能力时保持默认 scope：
+
+    ```bash
+    LARK_OAUTH_SCOPES=offline_access
+    ```
+
+<Callout type="warning">
+**redirect URI 在 Lark 应用和 `LARK_REDIRECT_URI` 里必须完全一致**，包括协议、host、路径和端口。这个流程的 callback 是后端路由 `/api/auth/lark/callback`，不是前端的 `/auth/callback`。
+</Callout>
+
+## 租户白名单
+
+Multica 用 Lark 租户控制账号进入，不再用邮箱白名单。OAuth callback 阶段，server 会请求 Lark user info，读取 `tenant_key`，只有这个 key 在 `ALLOWED_TENANT_KEYS` 里才允许登录。
 
 <Mermaid chart={`
 graph TD
-    Start[新用户首次登录] --> A{email 在<br/>ALLOWED_EMAILS 里?}
-    A -- 是 --> Allow[允许注册]
-    A -- 否 --> B{domain 在<br/>ALLOWED_EMAIL_DOMAINS 里?}
-    B -- 是 --> Allow
-    B -- 否 --> C{任一白名单<br/>非空?}
-    C -- 是 --> Block[拒绝]
-    C -- 否 --> D{ALLOW_SIGNUP<br/>= true?}
-    D -- 是 --> Allow
-    D -- 否 --> Block
+    Start[用户打开 Multica] --> Auth[跳转到 Lark OAuth]
+    Auth --> Callback[Lark callback 返回 code]
+    Callback --> UserInfo[获取 user_info]
+    UserInfo --> Tenant{tenant_key 在<br/>ALLOWED_TENANT_KEYS?}
+    Tenant -- 否 --> Block[拒绝登录]
+    Tenant -- 是 --> Upsert[创建或更新用户]
+    Upsert --> Session[创建 Redis sid session]
 `} />
 
-**已经登录过的老用户永远可以再次登录**——signup 白名单只对**首次注册**生效，不拦截老用户。
+多个 tenant key 用英文逗号分隔：
 
-- **`ALLOWED_EMAILS`**（最高优先级）—— 显式邮箱白名单，逗号分隔。**非空时只有列表里的邮箱能注册**。
-- **`ALLOWED_EMAIL_DOMAINS`**—— 域名白名单，逗号分隔（例如 `company.io,partner.com`）。
-- **`ALLOW_SIGNUP`** —— 总开关，默认 `true`。设 `false` 完全关闭注册。
+```bash
+ALLOWED_TENANT_KEYS=tn_abc123,tn_def456
+```
 
-<Callout type="warning">
-**三层白名单是 AND 语义，不是 OR。** 很多人第一直觉是「设 `ALLOWED_EMAIL_DOMAINS=company.io` + `ALLOW_SIGNUP=true` 就是允许 company.io 和其他所有人」——**不是**。任何一层白名单只要设了非空值，**不匹配的邮箱直接拒**，`ALLOW_SIGNUP=true` 挡不住。
+获取 tenant key 的方式：查看一次成功的 Lark `authen/v1/user_info` 响应，或从你租户可用的 Lark 管理后台 / 开放平台工具里读取。
 
-要真的「允许所有人」，所有三个环境变量都留空（或 `ALLOW_SIGNUP=true`）。
-</Callout>
+旧的 `ALLOW_SIGNUP`、`ALLOWED_EMAILS`、`ALLOWED_EMAIL_DOMAINS` 已不再生效。用户所属 Lark 租户被允许，就能登录并创建或更新 Multica 用户记录；租户不在白名单里，就进不了实例。
 
-**典型配法**：
+## 浏览器 session
 
-| 需求 | 配置 |
-|---|---|
-| 公司内网，只允许 `company.io` 员工 | `ALLOWED_EMAIL_DOMAINS=company.io` |
-| 公司内网 + 几个外部合作者 | `ALLOWED_EMAIL_DOMAINS=company.io` + 合作者个人邮箱加到 `ALLOWED_EMAILS` |
-| 完全关闭自助注册，只能邀请 | `ALLOW_SIGNUP=false` |
-| 开放注册（不推荐生产用）| 三个都留空 |
+浏览器认证是 server-side session：
 
-## 关了注册还能邀请人进来吗
+- `multica_auth` 保存 opaque 32-byte base64url `sid`
+- Redis 在 `session:<sid>` 保存 session payload
+- `SESSION_TTL_SECONDS` 控制 sliding TTL，默认 7 天
+- 每个已认证请求会异步刷新 session TTL
+- Logout 删除当前 Redis session 并清 cookie
+- 工作区角色变更、成员移除会撤销该用户的 session，让权限变化在下一次请求生效
 
-**只对已经有 Multica 账号的人能**。接受邀请那一步不检查 signup 白名单——如果对方已经注册过（比如在别的工作区），他们点链接登录就能直接接受。
+Redis 是必需依赖，因为浏览器 session、OAuth state、原生客户端 handoff nonce 都存在 Redis。生产环境没有内存 fallback，也没有 JWT fallback。
 
-**但还没注册过的人，邀请救不了他们**。他们接受邀请前必须先登录，登录的第一步（发验证码）会过 signup 白名单检查。如果你 `ALLOW_SIGNUP=false`、或他们的邮箱不在 `ALLOWED_EMAILS` / `ALLOWED_EMAIL_DOMAINS` 里，他们**没法完成注册**，也就没法接受邀请。
+## CSRF 和 cookie
 
-要邀请一个还没注册的外部协作者：临时把他们的邮箱加到 `ALLOWED_EMAILS`，等他们注册 + 接受邀请之后再把这条移掉。
+`CSRF_SECRET` 必须是至少 32 byte 的高熵值。可读的 `multica_csrf` cookie 是 nonce 和 session id 的 HMAC，用来防止能写子域 cookie 的攻击者伪造有效 CSRF 状态。
 
-邀请的创建和使用见 [成员与权限](/members-roles)。
+`FRONTEND_ORIGIN` 设置成用户在浏览器里打开的精确 origin：
+
+```bash
+FRONTEND_ORIGIN=https://multica.yourdomain.com
+```
+
+`FRONTEND_ORIGIN` 会影响 cookie 安全属性、CORS、WebSocket origin 检查，以及需要把用户带回 app 的链接。
+
+只有当前端和后端分别在同一个注册域名的不同子域时，才设置 `COOKIE_DOMAIN`：
+
+```bash
+COOKIE_DOMAIN=.yourdomain.com
+```
+
+单 host 部署、localhost、局域网 IP、单一公网 hostname 都保持 `COOKIE_DOMAIN` 为空。不要设成 IP 地址；浏览器会拒绝带 IP literal `Domain` 属性的 cookie。
+
+## CLI 和桌面端 handoff
+
+原生客户端不用浏览器 session。它们用一次性 nonce 换长期个人访问令牌（`mul_...`）：
+
+<Mermaid chart={`
+sequenceDiagram
+    participant Browser as 浏览器
+    participant Server
+    participant Native as CLI/桌面端
+    Browser->>Server: POST /api/handoff/issue { kind }
+    Server-->>Browser: nonce
+    Browser-->>Native: 只传 nonce
+    Native->>Server: POST /api/handoff/redeem { nonce }
+    Server-->>Native: PAT
+`} />
+
+PAT 不会出现在 URL 栏、浏览器历史记录或 deep link 日志里。nonce 存在 Redis，TTL 是 60 秒，并且只能消费一次；重复或过期兑换会返回 `410 Gone`。
+
+## 生产检查清单
+
+- 配好 `LARK_APP_ID`、`LARK_APP_SECRET` 和完全一致的 `LARK_REDIRECT_URI`
+- `ALLOWED_TENANT_KEYS` 只写允许访问这个实例的租户
+- `CSRF_SECRET` 至少 32 byte
+- 运行 Redis 并设置 `REDIS_URL`
+- `FRONTEND_ORIGIN` 设置成公开 app origin
+- 除非需要跨子域 cookie，否则保持 `COOKIE_DOMAIN` 为空
+- 确认 `/api/auth/lark/authorize` 会跳到 Lark，callback 后能创建 session
+- 确认 CLI / 桌面端登录能在 60 秒内兑换 handoff nonce
 
 ## 下一步
 
 - [环境变量](/environment-variables) —— 这一页用到的环境变量完整定义
-- [认证与令牌](/auth-tokens) —— JWT / PAT / Daemon Token 的分类和使用
-- [故障排查](/troubleshooting) —— 验证码收不到、OAuth 报 `redirect_uri_mismatch`、注册被拒的常见排查
+- [认证与令牌](/auth-tokens) —— PAT / Daemon Token 的分类和使用
+- [故障排查](/troubleshooting) —— OAuth callback 错误、session store 故障、redirect loop
