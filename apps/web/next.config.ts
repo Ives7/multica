@@ -3,13 +3,17 @@ import { config } from "dotenv";
 import { resolve } from "path";
 
 // Load the same env file as the local scripts so worktrees can run on
-// isolated ports.
-config({ path: resolve(__dirname, "../..", process.env.ENV_FILE ?? ".env") });
+// isolated ports. Next dev may set process.env.PORT to the frontend port,
+// so keep dotenv's parsed value around for the backend fallback below.
+const envResult = config({
+  path: resolve(__dirname, "../..", process.env.ENV_FILE ?? ".env"),
+});
+const backendPort = envResult.parsed?.PORT || "8080";
 
 const remoteApiUrl =
   process.env.REMOTE_API_URL ||
   process.env.NEXT_PUBLIC_API_URL ||
-  `http://localhost:${process.env.PORT || "8080"}`;
+  `http://127.0.0.1:${backendPort}`;
 const docsUrl = process.env.DOCS_URL || "http://localhost:4000";
 
 // Parse hostnames from CORS_ALLOWED_ORIGINS so that Next.js dev server
