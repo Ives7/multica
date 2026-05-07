@@ -66,16 +66,28 @@ wait_for_exit() {
   wait "$pid" 2>/dev/null || true
 }
 
+kill_port_listener() {
+  local port=$1
+  local pid
+
+  for pid in $(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true); do
+    kill_process_tree "$pid"
+    wait_for_exit "$pid"
+  done
+}
+
 cleanup() {
   echo ""
   if [ "$STARTED_BACKEND" = true ] && [ -n "$BACKEND_PID" ]; then
     kill_process_tree "$BACKEND_PID"
     wait_for_exit "$BACKEND_PID"
+    kill_port_listener "$PORT"
     echo "    Stopped backend (PID $BACKEND_PID)"
   fi
   if [ "$STARTED_FRONTEND" = true ] && [ -n "$FRONTEND_PID" ]; then
     kill_process_tree "$FRONTEND_PID"
     wait_for_exit "$FRONTEND_PID"
+    kill_port_listener "$FRONTEND_PORT"
     echo "    Stopped frontend (PID $FRONTEND_PID)"
   fi
   echo ""
