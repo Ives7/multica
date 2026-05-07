@@ -175,6 +175,7 @@
     "delete_failed": "删除评论失败",
     "reply_count_other": "{{count}} 条回复",
     "leave_comment_placeholder": "留下评论...",
+    "submit_aria_label": "发送评论",
     "expand_tooltip": "展开",
     "collapse_tooltip": "收起"
   },
