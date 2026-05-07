@@ -371,11 +371,11 @@ function Install-Server {
     Write-Ok "Repository ready at $InstallDir ($serverRef)"
 
     if (-not (Test-Path ".env")) {
-        Write-Info "Creating .env with random JWT_SECRET..."
+        Write-Info "Creating .env with random CSRF_SECRET..."
         Copy-Item ".env.example" ".env"
-        $jwt = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
-        (Get-Content ".env") -replace '^JWT_SECRET=.*', "JWT_SECRET=$jwt" | Set-Content ".env"
-        Write-Ok "Generated .env with random JWT_SECRET"
+        $csrf = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
+        (Get-Content ".env") -replace '^CSRF_SECRET=.*', "CSRF_SECRET=$csrf" | Set-Content ".env"
+        Write-Ok "Generated .env with random CSRF_SECRET"
     } else {
         Write-Ok "Using existing .env"
     }
@@ -459,8 +459,8 @@ function Start-LocalInstall {
     Write-Host ""
     Write-Host "     multica setup self-host  " -NoNewline; Write-Host "# Configure + authenticate + start daemon" -ForegroundColor DarkGray
     Write-Host ""
-    Write-Host "  Login: configure RESEND_API_KEY in .env for email codes,"
-    Write-Host "  or read the generated code from backend logs when Resend is unset."
+    Write-Host "  Login: configure LARK_APP_ID, LARK_APP_SECRET,"
+    Write-Host "  LARK_REDIRECT_URI, and ALLOWED_TENANT_KEYS in .env."
     Write-Host ""
     Write-Host "  To stop all services:"
     Write-Host '     $env:MULTICA_MODE="stop"; irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex'

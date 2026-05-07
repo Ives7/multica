@@ -35,14 +35,47 @@ EXIT_CODE=0
 # --------------------------------------------------------------------------
 # Cleanup: kill only services this script started
 # --------------------------------------------------------------------------
+kill_process_tree() {
+  local pid=$1
+  local child
+
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_process_tree "$child"
+  done
+
+  kill "$pid" 2>/dev/null || true
+}
+
+wait_for_exit() {
+  local pid=$1
+  local attempts=${2:-20}
+
+  while kill -0 "$pid" 2>/dev/null && [ "$attempts" -gt 0 ]; do
+    sleep 0.2
+    attempts=$((attempts - 1))
+  done
+
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+
+  wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
   echo ""
   if [ "$STARTED_BACKEND" = true ] && [ -n "$BACKEND_PID" ]; then
-    kill "$BACKEND_PID" 2>/dev/null && wait "$BACKEND_PID" 2>/dev/null || true
+    kill_process_tree "$BACKEND_PID"
+    wait_for_exit "$BACKEND_PID"
     echo "    Stopped backend (PID $BACKEND_PID)"
   fi
   if [ "$STARTED_FRONTEND" = true ] && [ -n "$FRONTEND_PID" ]; then
-    kill "$FRONTEND_PID" 2>/dev/null && wait "$FRONTEND_PID" 2>/dev/null || true
+    kill_process_tree "$FRONTEND_PID"
+    wait_for_exit "$FRONTEND_PID"
     echo "    Stopped frontend (PID $FRONTEND_PID)"
   fi
   echo ""

@@ -18,12 +18,15 @@ POSTGRES_DB="${POSTGRES_DB:-multica}"
 POSTGRES_USER="${POSTGRES_USER:-multica}"
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-multica}"
 DATABASE_URL="${DATABASE_URL:-}"
+REDIS_URL="${REDIS_URL:-}"
 
 export PGPASSWORD="$POSTGRES_PASSWORD"
 
 db_host=""
 db_port="${POSTGRES_PORT:-5432}"
 db_name="$POSTGRES_DB"
+redis_host=""
+redis_port="6379"
 
 parse_database_url() {
   local rest authority hostport path port_part
@@ -62,8 +65,39 @@ if [ -n "$DATABASE_URL" ]; then
   parse_database_url
 fi
 
+parse_redis_url() {
+  local rest authority hostport port_part
+
+  rest="${REDIS_URL#*://}"
+  rest="${rest%%\?*}"
+  authority="${rest%%/*}"
+  hostport="${authority##*@}"
+
+  if [[ "$hostport" == \[* ]]; then
+    redis_host="${hostport#\[}"
+    redis_host="${redis_host%%]*}"
+    port_part="${hostport#*\]}"
+    if [[ "$port_part" == :* ]] && [ -n "${port_part#:}" ]; then
+      redis_port="${port_part#:}"
+    fi
+  else
+    redis_host="${hostport%%:*}"
+    if [[ "$hostport" == *:* ]] && [ -n "${hostport##*:}" ]; then
+      redis_port="${hostport##*:}"
+    fi
+  fi
+}
+
+if [ -n "$REDIS_URL" ]; then
+  parse_redis_url
+fi
+
 is_local() {
   [ -z "$DATABASE_URL" ] || [ "$db_host" = "localhost" ] || [ "$db_host" = "127.0.0.1" ] || [ "$db_host" = "::1" ]
+}
+
+redis_is_local() {
+  [ -n "$REDIS_URL" ] && { [ "$redis_host" = "localhost" ] || [ "$redis_host" = "127.0.0.1" ] || [ "$redis_host" = "::1" ]; }
 }
 
 if is_local; then
@@ -101,4 +135,16 @@ else
     echo "==> pg_isready not found. Skipping remote connectivity preflight."
     echo "✓ PostgreSQL configured (remote: $db_host:$db_port). Database: $db_name"
   fi
+fi
+
+if redis_is_local; then
+  echo "==> Ensuring shared Redis container is running on localhost:${redis_port}..."
+  docker compose up -d redis
+
+  echo "==> Waiting for Redis to be ready..."
+  until docker compose exec -T redis redis-cli ping > /dev/null 2>&1; do
+    sleep 1
+  done
+
+  echo "✓ Redis ready (local Docker). URL: $REDIS_URL"
 fi

@@ -19,7 +19,8 @@ MULTICA_APP_URL ?= $(FRONTEND_ORIGIN)
 DATABASE_URL ?= postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:$(POSTGRES_PORT)/$(POSTGRES_DB)?sslmode=disable
 NEXT_PUBLIC_API_URL ?= http://localhost:$(PORT)
 NEXT_PUBLIC_WS_URL ?= ws://localhost:$(PORT)/ws
-GOOGLE_REDIRECT_URI ?= $(FRONTEND_ORIGIN)/auth/callback
+LARK_REDIRECT_URI ?= http://localhost:$(PORT)/api/auth/lark/callback
+REDIS_URL ?= redis://localhost:6379
 MULTICA_SERVER_URL ?= ws://localhost:$(PORT)/ws
 
 export
@@ -56,13 +57,13 @@ selfhost: ## Create .env if needed, then pull and start the official self-hosted
 	@if [ ! -f .env ]; then \
 		echo "==> Creating .env from .env.example..."; \
 		cp .env.example .env; \
-		JWT=$$(openssl rand -hex 32); \
+		CSRF=$$(openssl rand -hex 32); \
 		if [ "$$(uname)" = "Darwin" ]; then \
-			sed -i '' "s/^JWT_SECRET=.*/JWT_SECRET=$$JWT/" .env; \
+			sed -i '' "s/^CSRF_SECRET=.*/CSRF_SECRET=$$CSRF/" .env; \
 		else \
-			sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$$JWT/" .env; \
+			sed -i "s/^CSRF_SECRET=.*/CSRF_SECRET=$$CSRF/" .env; \
 		fi; \
-		echo "==> Generated random JWT_SECRET"; \
+		echo "==> Generated random CSRF_SECRET"; \
 	fi
 	@echo "==> Pulling official Multica images..."
 	@if ! docker compose -f docker-compose.selfhost.yml pull; then \
@@ -90,8 +91,8 @@ selfhost: ## Create .env if needed, then pull and start the official self-hosted
 		echo "Images: $${MULTICA_BACKEND_IMAGE:-ghcr.io/multica-ai/multica-backend}:$${MULTICA_IMAGE_TAG:-latest}"; \
 		echo "        $${MULTICA_WEB_IMAGE:-ghcr.io/multica-ai/multica-web}:$${MULTICA_IMAGE_TAG:-latest}"; \
 		echo ""; \
-		echo "Log in: configure RESEND_API_KEY in .env for email codes,"; \
-		echo "        or read the generated code from backend logs when Resend is unset."; \
+		echo "Log in: configure LARK_APP_ID, LARK_APP_SECRET,"; \
+		echo "        LARK_REDIRECT_URI, and ALLOWED_TENANT_KEYS in .env."; \
 		echo ""; \
 		echo "Next — install the CLI and connect your machine:"; \
 		echo "  brew install multica-ai/tap/multica"; \
@@ -106,13 +107,13 @@ selfhost-build: ## Build backend/web from the current checkout and start the sel
 	@if [ ! -f .env ]; then \
 		echo "==> Creating .env from .env.example..."; \
 		cp .env.example .env; \
-		JWT=$$(openssl rand -hex 32); \
+		CSRF=$$(openssl rand -hex 32); \
 		if [ "$$(uname)" = "Darwin" ]; then \
-			sed -i '' "s/^JWT_SECRET=.*/JWT_SECRET=$$JWT/" .env; \
+			sed -i '' "s/^CSRF_SECRET=.*/CSRF_SECRET=$$CSRF/" .env; \
 		else \
-			sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$$JWT/" .env; \
+			sed -i "s/^CSRF_SECRET=.*/CSRF_SECRET=$$CSRF/" .env; \
 		fi; \
-		echo "==> Generated random JWT_SECRET"; \
+		echo "==> Generated random CSRF_SECRET"; \
 	fi
 	@echo "==> Building Multica from the current checkout..."
 	docker compose -f docker-compose.selfhost.yml -f docker-compose.selfhost.build.yml up -d --build
@@ -129,8 +130,8 @@ selfhost-build: ## Build backend/web from the current checkout and start the sel
 		echo "  Frontend: http://localhost:$${FRONTEND_PORT:-3000}"; \
 		echo "  Backend:  http://localhost:$${PORT:-8080}"; \
 		echo ""; \
-		echo "Log in: configure RESEND_API_KEY in .env for email codes,"; \
-		echo "        or read the generated code from backend logs when Resend is unset."; \
+		echo "Log in: configure LARK_APP_ID, LARK_APP_SECRET,"; \
+		echo "        LARK_REDIRECT_URI, and ALLOWED_TENANT_KEYS in .env."; \
 		echo ""; \
 		echo "Built images locally via docker-compose.selfhost.build.yml."; \
 		echo "Local tags: multica-backend:dev and multica-web:dev."; \

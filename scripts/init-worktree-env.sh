@@ -22,6 +22,7 @@ postgres_port=5432
 backend_port=$((18080 + offset))
 frontend_port=$((13000 + offset))
 frontend_origin="http://localhost:${frontend_port}"
+csrf_secret="$(openssl rand -hex 32 2>/dev/null || printf 'local-worktree-csrf-secret-%s-please-replace' "$hash_value")"
 
 cat > "$ENV_FILE" <<EOF
 POSTGRES_DB=${postgres_db}
@@ -31,14 +32,18 @@ POSTGRES_PORT=${postgres_port}
 DATABASE_URL=postgres://multica:multica@localhost:${postgres_port}/${postgres_db}?sslmode=disable
 
 PORT=${backend_port}
-JWT_SECRET=change-me-in-production
-MULTICA_DEV_VERIFICATION_CODE=888888
 MULTICA_SERVER_URL=ws://localhost:${backend_port}/ws
 MULTICA_APP_URL=${frontend_origin}
 
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
-GOOGLE_REDIRECT_URI=${frontend_origin}/auth/callback
+LARK_APP_ID=local-worktree-app
+LARK_APP_SECRET=local-worktree-secret
+LARK_REDIRECT_URI=http://localhost:${backend_port}/api/auth/lark/callback
+LARK_OAUTH_DOMAIN=https://open.feishu.cn
+LARK_OAUTH_SCOPES=offline_access
+ALLOWED_TENANT_KEYS=e2e-tenant
+CSRF_SECRET=${csrf_secret}
+SESSION_TTL_SECONDS=604800
+REDIS_URL=redis://localhost:6379
 
 FRONTEND_PORT=${frontend_port}
 FRONTEND_ORIGIN=${frontend_origin}

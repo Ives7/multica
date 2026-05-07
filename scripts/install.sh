@@ -298,16 +298,16 @@ setup_server() {
 
   # Generate .env if needed
   if [ ! -f .env ]; then
-    info "Creating .env with random JWT_SECRET..."
+    info "Creating .env with random CSRF_SECRET..."
     cp .env.example .env
-    local jwt
-    jwt=$(openssl rand -hex 32)
+    local csrf
+    csrf=$(openssl rand -hex 32)
     if [ "$(uname -s)" = "Darwin" ]; then
-      sed -i '' "s/^JWT_SECRET=.*/JWT_SECRET=$jwt/" .env
+      sed -i '' "s/^CSRF_SECRET=.*/CSRF_SECRET=$csrf/" .env
     else
-      sed -i "s/^JWT_SECRET=.*/JWT_SECRET=$jwt/" .env
+      sed -i "s/^CSRF_SECRET=.*/CSRF_SECRET=$csrf/" .env
     fi
-    ok "Generated .env with random JWT_SECRET"
+    ok "Generated .env with random CSRF_SECRET"
   else
     ok "Using existing .env"
   fi
@@ -392,8 +392,8 @@ run_with_server() {
   printf "\n"
   printf "     ${CYAN}multica setup self-host${RESET}   # Configure + authenticate + start daemon\n"
   printf "\n"
-  printf "  ${BOLD}Login:${RESET} configure ${CYAN}RESEND_API_KEY${RESET} in .env for email codes,\n"
-  printf "  or read the generated code from backend logs when Resend is unset.\n"
+  printf "  ${BOLD}Login:${RESET} configure ${CYAN}LARK_APP_ID${RESET}, ${CYAN}LARK_APP_SECRET${RESET},\n"
+  printf "  ${CYAN}LARK_REDIRECT_URI${RESET}, and ${CYAN}ALLOWED_TENANT_KEYS${RESET} in .env.\n"
   printf "\n"
   printf "  ${BOLD}To stop all services:${RESET}\n"
   printf "     curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash -s -- --stop\n"
