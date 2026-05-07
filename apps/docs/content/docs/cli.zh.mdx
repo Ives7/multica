@@ -40,6 +40,7 @@ Token 类型的详细区分见 [认证与令牌](/auth-tokens)。
 | `multica workspace list` | 列出你有权访问的所有工作区 |
 | `multica workspace get <slug>` | 查看一个工作区的详情 |
 | `multica workspace members` | 列出当前工作区的成员 |
+| `multica workspace update <id> --name "..." [--description "..."] [--context "..."] [--issue-prefix "..."]` | 修改 workspace 元数据（admin/owner 权限）。长文本可用 `--description-stdin` / `--context-stdin`。 |
 
 ## Issue 和 Project
 
@@ -124,6 +125,6 @@ v2 会给每条命令一个独立的详细 reference 页。
 
 ## 下一步
 
-- [认证与令牌](/auth-tokens) —— PAT / JWT / Daemon Token 的区别
+- [认证与令牌](/auth-tokens) —— 浏览器 session、PAT、Daemon Token 的区别
 - [守护进程与运行时](/daemon-runtimes) —— `daemon` 命令背后的工作机制
 - [创建和配置智能体](/agents-create) —— `multica agent create` 的完整选项

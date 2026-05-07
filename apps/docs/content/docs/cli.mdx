@@ -40,6 +40,7 @@ For the difference between token types, see [Authentication and tokens](/auth-to
 | `multica workspace list` | List every workspace you can access |
 | `multica workspace get <slug>` | Show details for one workspace |
 | `multica workspace members` | List members of the current workspace |
+| `multica workspace update <id> --name "..." [--description "..."] [--context "..."] [--issue-prefix "..."]` | Update workspace metadata (admin/owner). Long fields accept `--description-stdin` / `--context-stdin`. |
 
 ## Issues and projects
 
@@ -124,6 +125,6 @@ v2 will ship a dedicated detailed reference page for each command.
 
 ## Next steps
 
-- [Authentication and tokens](/auth-tokens) — PAT vs. JWT vs. daemon token
+- [Authentication and tokens](/auth-tokens) — browser sessions, PATs, and daemon tokens
 - [Daemon and runtimes](/daemon-runtimes) — how the `daemon` commands work under the hood
 - [Creating and configuring agents](/agents-create) — all options for `multica agent create`

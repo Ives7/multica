@@ -7,7 +7,6 @@ test.describe("Comments", () => {
 
   test.beforeEach(async ({ page }) => {
     api = await createTestApi();
-    await api.createIssue("E2E Comment Test " + Date.now());
     await loginAsDefault(page);
   });
 
@@ -16,25 +15,24 @@ test.describe("Comments", () => {
   });
 
   test("can add a comment on an issue", async ({ page }) => {
-    // Wait for issues to load and click first one. `*=` matches both legacy
-    // `/issues/{id}` and URL-refactored `/{slug}/issues/{id}` hrefs.
-    const issueLink = page.locator('a[href*="/issues/"]').first();
+    const issue = await api.createIssue("E2E Comment Test " + Date.now());
+    await page.reload();
+    const issueLink = page.locator(`a[href$="/issues/${issue.id}"]`);
     await expect(issueLink).toBeVisible({ timeout: 5000 });
     await issueLink.click();
     await page.waitForURL(/\/issues\/[\w-]+/);
-
-    // Wait for issue detail to load
     await expect(page.locator("text=Properties")).toBeVisible();
 
     // Type a comment
     const commentText = "E2E comment " + Date.now();
-    const commentInput = page.locator(
-      'input[placeholder="Leave a comment..."]',
-    );
-    await commentInput.fill(commentText);
+    const commentInput = page.getByRole("textbox", { name: "Leave a comment..." });
+    await commentInput.click();
+    await page.keyboard.type(commentText);
 
     // Submit the comment
-    await page.locator('form button[type="submit"]').last().click();
+    const sendButton = page.getByRole("button", { name: "Send comment" });
+    await expect(sendButton).toBeEnabled();
+    await sendButton.click();
 
     // Comment should appear in the activity section
     await expect(page.locator(`text=${commentText}`)).toBeVisible({
@@ -43,15 +41,16 @@ test.describe("Comments", () => {
   });
 
   test("comment submit button is disabled when empty", async ({ page }) => {
-    const issueLink = page.locator('a[href*="/issues/"]').first();
+    const issue = await api.createIssue("E2E Empty Comment Test " + Date.now());
+    await page.reload();
+    const issueLink = page.locator(`a[href$="/issues/${issue.id}"]`);
     await expect(issueLink).toBeVisible({ timeout: 5000 });
     await issueLink.click();
     await page.waitForURL(/\/issues\/[\w-]+/);
-
     await expect(page.locator("text=Properties")).toBeVisible();
 
     // Submit button should be disabled when input is empty
-    const submitBtn = page.locator('form button[type="submit"]').last();
+    const submitBtn = page.getByRole("button", { name: "Send comment" });
     await expect(submitBtn).toBeDisabled();
   });
 });
