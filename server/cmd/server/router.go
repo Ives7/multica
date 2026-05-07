@@ -220,12 +220,12 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// Auth (public). Logout is technically authenticated via the
 	// session cookie, but we keep it here so a stale-cookie client
 	// can still POST and clear server-side without a 401 round-trip.
-	r.Post("/auth/logout", h.Logout)
+	r.Post("/api/auth/logout", h.Logout)
 
 	// Lark OAuth round-trip. Both endpoints are public (state cookie +
 	// Redis state both verify the round-trip).
-	r.Get("/auth/lark/authorize", h.LarkAuthorize)
-	r.Get("/auth/lark/callback", h.LarkCallback)
+	r.Get("/api/auth/lark/authorize", h.LarkAuthorize)
+	r.Get("/api/auth/lark/callback", h.LarkCallback)
 
 	// Handoff redeem is public — the nonce IS the credential. Issue
 	// requires a real session, so it lives in the protected group.

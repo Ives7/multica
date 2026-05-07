@@ -1,75 +1,37 @@
-//go:build legacy_jwt_auth_middleware
-// +build legacy_jwt_auth_middleware
-
-// Legacy JWT-bearer test surface — the Auth middleware no longer
-// accepts JWTs (removed alongside email/Resend + Google OAuth). Pinned
-// behind a build tag so the file stays compile-checked while the
-// rewrite onto sid + PAT lands in Phase 6.
-
 package middleware
 
 import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
-	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/auth/session"
 	"github.com/redis/go-redis/v9"
 )
 
-// newRedisTestClient connects to REDIS_TEST_URL, flushes, and skips when
-// unset — same gating pattern the rest of the suite uses for Redis-backed
-// tests, so `go test ./...` works on a stock laptop without a Redis.
-func newRedisTestClient(t *testing.T) *redis.Client {
+// authTestRedis spins up an in-process Redis substitute and returns a
+// connected client. Used by every Auth-middleware test that needs a real
+// session.Store — miniredis is part of the suite so unit tests run with
+// no external services.
+func authTestRedis(t *testing.T) *redis.Client {
 	t.Helper()
-	url := os.Getenv("REDIS_TEST_URL")
-	if url == "" {
-		t.Skip("REDIS_TEST_URL not set")
-	}
-	opts, err := redis.ParseURL(url)
-	if err != nil {
-		t.Fatalf("parse REDIS_TEST_URL: %v", err)
-	}
-	rdb := redis.NewClient(opts)
-	ctx := context.Background()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		t.Skipf("REDIS_TEST_URL unreachable: %v", err)
-	}
-	if err := rdb.FlushDB(ctx).Err(); err != nil {
-		t.Fatalf("flushdb: %v", err)
-	}
-	t.Cleanup(func() {
-		rdb.FlushDB(context.Background())
-		rdb.Close()
-	})
+	srv := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
+	t.Cleanup(func() { rdb.Close() })
 	return rdb
 }
 
-func generateToken(claims jwt.MapClaims, secret []byte) string {
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	s, _ := token.SignedString(secret)
-	return s
+func newSessionStore(t *testing.T) (*session.Store, *redis.Client) {
+	rdb := authTestRedis(t)
+	return session.NewStore(rdb), rdb
 }
 
-func validClaims() jwt.MapClaims {
-	return jwt.MapClaims{
-		"sub":   "test-user-id",
-		"email": "test@multica.ai",
-		"exp":   time.Now().Add(time.Hour).Unix(),
-	}
-}
-
-// authMiddleware returns the Auth middleware with nil queries (JWT-only tests).
-func authMiddleware(next http.Handler) http.Handler {
-	return Auth(nil, nil)(next)
-}
-
-func TestAuth_MissingHeader(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestAuth_NoCredentials(t *testing.T) {
+	mw := Auth(nil, nil, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("next handler should not be called")
 	}))
 
@@ -80,171 +42,60 @@ func TestAuth_MissingHeader(t *testing.T) {
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
-	if body := w.Body.String(); body != `{"error":"missing authorization"}`+"\n" {
-		t.Fatalf("unexpected body: %s", body)
+	if got := w.Body.String(); got != `{"error":"missing authorization"}` {
+		t.Fatalf("unexpected body: %s", got)
 	}
 }
 
-func TestAuth_NoBearerPrefix(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestAuth_AuthorizationWithoutBearerPrefix(t *testing.T) {
+	mw := Auth(nil, nil, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatal("next handler should not be called")
 	}))
 
 	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Token some-token")
+	req.Header.Set("Authorization", "Token mul_xyz")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", w.Code)
 	}
-	// Non-Bearer Authorization header with no cookie falls through to "missing authorization".
-	if body := w.Body.String(); body != `{"error":"missing authorization"}`+"\n" {
-		t.Fatalf("unexpected body: %s", body)
+	if got := w.Body.String(); got != `{"error":"invalid authorization format"}` {
+		t.Fatalf("unexpected body: %s", got)
 	}
 }
 
-func TestAuth_InvalidToken(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
+func TestAuth_BearerNonPATRejected(t *testing.T) {
+	// JWTs are no longer accepted. Anything that isn't a mul_ PAT in the
+	// Authorization header must 401 — daemon tokens (mdt_) belong on
+	// /api/daemon only.
+	cases := []string{
+		"some.jwt.token",
+		"mdt_some_daemon_token",
+		"random",
+	}
+	for _, tok := range cases {
+		t.Run(tok, func(t *testing.T) {
+			mw := Auth(nil, nil, nil)
+			handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Fatal("next handler should not be called")
+			}))
 
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer not-a-valid-jwt")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
+			req := httptest.NewRequest("GET", "/api/me", nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
 
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401, got %d", w.Code)
+			}
+		})
 	}
 }
 
-func TestAuth_ExpiredToken(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
-
-	claims := validClaims()
-	claims["exp"] = time.Now().Add(-time.Hour).Unix()
-	token := generateToken(claims, auth.JWTSecret())
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuth_WrongSecret(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
-
-	token := generateToken(validClaims(), []byte("wrong-secret"))
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuth_WrongSigningMethod(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
-
-	// Use "none" signing method
-	token := jwt.NewWithClaims(jwt.SigningMethodNone, validClaims())
-	s, _ := token.SignedString(jwt.UnsafeAllowNoneSignatureType)
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer "+s)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuth_ValidToken(t *testing.T) {
-	var gotUserID, gotEmail string
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotUserID = r.Header.Get("X-User-ID")
-		gotEmail = r.Header.Get("X-User-Email")
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	token := generateToken(validClaims(), auth.JWTSecret())
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	if gotUserID != "test-user-id" {
-		t.Fatalf("expected X-User-ID 'test-user-id', got '%s'", gotUserID)
-	}
-	if gotEmail != "test@multica.ai" {
-		t.Fatalf("expected X-User-Email 'test@multica.ai', got '%s'", gotEmail)
-	}
-}
-
-func TestAuth_MissingClaims(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
-
-	// Token with no sub or email claims, only exp
-	claims := jwt.MapClaims{
-		"exp": time.Now().Add(time.Hour).Unix(),
-	}
-	token := generateToken(claims, auth.JWTSecret())
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer "+token)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-func TestAuth_InvalidPAT(t *testing.T) {
-	handler := authMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatal("next handler should not be called")
-	}))
-
-	req := httptest.NewRequest("GET", "/api/me", nil)
-	req.Header.Set("Authorization", "Bearer mul_invalid_token_here")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401, got %d", w.Code)
-	}
-}
-
-// TestAuth_PATCacheHit pins the optimization: when the PAT cache already
-// holds an entry for this token, the middleware MUST NOT call into queries
-// — it short-circuits before the DB lookup and the last_used_at update.
-//
-// We exploit that by passing nil queries: a cache miss would dereference
-// the nil and panic; a cache hit must not. Reaching the next handler with
-// the cached user_id therefore proves the short-circuit fired.
 func TestAuth_PATCacheHit(t *testing.T) {
-	rdb := newRedisTestClient(t)
+	rdb := authTestRedis(t)
 	cache := auth.NewPATCache(rdb)
 	if cache == nil {
 		t.Fatal("expected non-nil cache")
@@ -255,7 +106,7 @@ func TestAuth_PATCacheHit(t *testing.T) {
 	cache.Set(context.Background(), hash, "cached-user-id", auth.AuthCacheTTL)
 
 	var gotUserID string
-	mw := Auth(nil, cache) // nil queries — only safe on cache hit
+	mw := Auth(nil, cache, nil) // nil queries — only safe on cache hit
 	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUserID = r.Header.Get("X-User-ID")
 		w.WriteHeader(http.StatusOK)
@@ -271,5 +122,157 @@ func TestAuth_PATCacheHit(t *testing.T) {
 	}
 	if gotUserID != "cached-user-id" {
 		t.Fatalf("expected cached X-User-ID, got %q", gotUserID)
+	}
+}
+
+func TestAuth_PATCacheMissNilQueries(t *testing.T) {
+	// On cache miss the middleware would normally hit the DB; with a nil
+	// queries handle it must surface 401 rather than panic.
+	rdb := authTestRedis(t)
+	cache := auth.NewPATCache(rdb)
+
+	mw := Auth(nil, cache, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not be called")
+	}))
+
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.Header.Set("Authorization", "Bearer mul_unknown_token")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", w.Code)
+	}
+}
+
+func TestAuth_SessionCookie_InvalidFormat(t *testing.T) {
+	store, _ := newSessionStore(t)
+	mw := Auth(nil, nil, store)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not be called")
+	}))
+
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: "not-a-valid-sid"})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 invalid sid, got %d", w.Code)
+	}
+	// Server must clear the bad cookie so the browser stops retrying.
+	clearFound := false
+	for _, c := range w.Result().Cookies() {
+		if c.Name == auth.AuthCookieName && c.MaxAge < 0 {
+			clearFound = true
+		}
+	}
+	if !clearFound {
+		t.Fatalf("expected auth cookie to be cleared on invalid sid")
+	}
+}
+
+func TestAuth_SessionCookie_NotFound(t *testing.T) {
+	store, _ := newSessionStore(t)
+	mw := Auth(nil, nil, store)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not be called")
+	}))
+
+	// Well-formed sid that has never been Created — Redis returns Nil.
+	sid, err := session.GenerateSID()
+	if err != nil {
+		t.Fatalf("GenerateSID: %v", err)
+	}
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: sid})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d (body=%s)", w.Code, w.Body.String())
+	}
+}
+
+func TestAuth_SessionCookie_Valid(t *testing.T) {
+	store, _ := newSessionStore(t)
+	sid, err := store.Create(context.Background(), session.Payload{
+		UserID:    "valid-user-id",
+		IP:        "203.0.113.5",
+		UserAgent: "Mozilla/5.0 Chrome/120.0",
+	})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+
+	var gotUserID string
+	var gotSID string
+	mw := Auth(nil, nil, store)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUserID = r.Header.Get("X-User-ID")
+		gotSID = SIDFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: sid})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (body=%s)", w.Code, w.Body.String())
+	}
+	if gotUserID != "valid-user-id" {
+		t.Fatalf("expected X-User-ID=valid-user-id, got %q", gotUserID)
+	}
+	if gotSID != sid {
+		t.Fatalf("expected SIDFromContext=%q, got %q", sid, gotSID)
+	}
+}
+
+func TestAuth_SessionCookie_NilStore503(t *testing.T) {
+	// Defensive: if the store wasn't wired up we must surface 503 rather
+	// than panic on a nil-pointer deref. Hits the well-formed-sid path
+	// (well-formed sids skip the format-rejection branch and reach the
+	// store).
+	mw := Auth(nil, nil, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not be called")
+	}))
+
+	sid, err := session.GenerateSID()
+	if err != nil {
+		t.Fatalf("GenerateSID: %v", err)
+	}
+	req := httptest.NewRequest("GET", "/api/me", nil)
+	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: sid})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", w.Code)
+	}
+}
+
+func TestAuth_SessionCookie_CSRFRequiredOnPOST(t *testing.T) {
+	store, _ := newSessionStore(t)
+	sid, err := store.Create(context.Background(), session.Payload{UserID: "u1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	mw := Auth(nil, nil, store)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler should not be called on missing CSRF")
+	}))
+
+	req := httptest.NewRequest("POST", "/api/agents", nil)
+	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: sid})
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF, got %d (body=%s)", w.Code, w.Body.String())
 	}
 }

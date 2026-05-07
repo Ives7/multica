@@ -300,7 +300,7 @@ export class ApiClient {
 
   // Auth
   async logout(): Promise<void> {
-    await this.fetch("/auth/logout", { method: "POST" });
+    await this.fetch("/api/auth/logout", { method: "POST" });
   }
 
   // Handoff: one-shot nonce protocol that funnels a freshly-minted PAT

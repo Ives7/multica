@@ -1,22 +1,37 @@
 /**
  * TestApiClient — lightweight API helper for E2E test data setup/teardown.
  *
- * Uses raw fetch so E2E tests have zero build-time coupling to the web app.
+ * After the Lark migration, the only long-lived user credential the API
+ * accepts is a Personal Access Token (Bearer mul_<...>). E2E setup therefore
+ * upserts the test user via SQL and mints a PAT directly, bypassing the OAuth
+ * round-trip. Browser-side sessions still require a sid cookie; those flows
+ * live in lark-auth.spec.ts until a mocked Lark server is wired in.
  */
 
 import "./env";
+import { createHash, randomBytes } from "crypto";
+
 import pg from "pg";
 
-// `||` (not `??`) so an empty `NEXT_PUBLIC_API_URL=` in .env still falls
-// back to localhost. dotenv sets unset-vs-empty both as "" — treating them
-// the same matches user intent.
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || `http://localhost:${process.env.PORT || "8080"}`;
-const DATABASE_URL = process.env.DATABASE_URL ?? "postgres://multica:multica@localhost:5432/multica?sslmode=disable";
+const API_BASE =
+  process.env.NEXT_PUBLIC_API_URL ||
+  `http://localhost:${process.env.PORT || "8080"}`;
+const DATABASE_URL =
+  process.env.DATABASE_URL ??
+  "postgres://multica:multica@localhost:5432/multica?sslmode=disable";
 
 interface TestWorkspace {
   id: string;
   name: string;
   slug: string;
+}
+
+function generatePAT(): string {
+  return "mul_" + randomBytes(20).toString("hex");
+}
+
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
 }
 
 export class TestApiClient {
@@ -29,75 +44,56 @@ export class TestApiClient {
     const client = new pg.Client(DATABASE_URL);
     await client.connect();
     try {
-      await client.query("SELECT pg_advisory_lock(hashtext($1))", [
-        `e2e-login:${email}`,
-      ]);
-
-      // Keep each E2E login isolated so previous test runs do not trip the
-      // per-email send-code rate limit.
-      await client.query("DELETE FROM verification_code WHERE email = $1", [email]);
-
-      // Step 1: Send verification code
-      const sendRes = await fetch(`${API_BASE}/auth/send-code`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
-      });
-      if (!sendRes.ok) {
-        throw new Error(`send-code failed: ${sendRes.status}`);
-      }
-
-      // Step 2: Read code from database
-      const result = await client.query(
-        "SELECT code FROM verification_code WHERE email = $1 AND used = FALSE AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
-        [email],
+      const unionId = `e2e:${email}`;
+      const upsert = await client.query<{ id: string }>(
+        `
+        INSERT INTO "user" (
+          name,
+          email,
+          union_id,
+          open_id,
+          tenant_key,
+          onboarded_at,
+          starter_content_state
+        )
+        VALUES ($1, $2, $3, $4, $5, now(), 'skipped_legacy')
+        ON CONFLICT (union_id) DO UPDATE SET
+          name = EXCLUDED.name,
+          email = EXCLUDED.email,
+          open_id = EXCLUDED.open_id,
+          tenant_key = EXCLUDED.tenant_key,
+          onboarded_at = COALESCE("user".onboarded_at, now()),
+          starter_content_state = COALESCE("user".starter_content_state, 'skipped_legacy')
+        RETURNING id
+        `,
+        [name, email, unionId, `open:${email}`, "e2e-tenant"],
       );
-      if (result.rows.length === 0) {
-        throw new Error(`No verification code found for ${email}`);
-      }
-
-      // Step 3: Verify code to get JWT
-      const verifyRes = await fetch(`${API_BASE}/auth/verify-code`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, code: result.rows[0].code }),
-      });
-      if (!verifyRes.ok) {
-        throw new Error(`verify-code failed: ${verifyRes.status}`);
-      }
-      const data = await verifyRes.json();
-
-      this.token = data.token;
+      const userId = upsert.rows[0].id;
 
       await client.query(
-        `
-          UPDATE "user"
-          SET starter_content_state = COALESCE(starter_content_state, 'skipped_legacy'),
-              onboarded_at = COALESCE(onboarded_at, now())
-          WHERE email = $1
-        `,
-        [email],
+        `DELETE FROM personal_access_token WHERE user_id = $1 AND name = 'e2e-pat'`,
+        [userId],
       );
 
-      // Update user name if needed
-      if (name && data.user?.name !== name) {
-        await this.authedFetch("/api/me", {
-          method: "PATCH",
-          body: JSON.stringify({ name }),
-        });
-      }
+      const raw = generatePAT();
+      await client.query(
+        `
+        INSERT INTO personal_access_token (
+          user_id,
+          name,
+          token_hash,
+          token_prefix,
+          expires_at,
+          device_kind
+        )
+        VALUES ($1, 'e2e-pat', $2, $3, NULL, NULL)
+        `,
+        [userId, hashToken(raw), raw.slice(0, 8)],
+      );
 
-      await client.query("DELETE FROM verification_code WHERE email = $1", [email]);
-
-      return data;
+      this.token = raw;
+      return { token: raw, user: { id: userId, email, name } };
     } finally {
-      try {
-        await client.query("SELECT pg_advisory_unlock(hashtext($1))", [
-          `e2e-login:${email}`,
-        ]);
-      } catch {
-        /* ignore unlock errors while closing the test helper */
-      }
       await client.end();
     }
   }
@@ -121,7 +117,8 @@ export class TestApiClient {
 
   async ensureWorkspace(name = "E2E Workspace", slug = "e2e-workspace") {
     const workspaces = await this.getWorkspaces();
-    const workspace = workspaces.find((item) => item.slug === slug) ?? workspaces[0];
+    const workspace =
+      workspaces.find((item) => item.slug === slug) ?? workspaces[0];
     if (workspace) {
       this.workspaceId = workspace.id;
       this.workspaceSlug = workspace.slug;
@@ -135,17 +132,22 @@ export class TestApiClient {
     if (res.ok) {
       const created = (await res.json()) as TestWorkspace;
       this.workspaceId = created.id;
+      this.workspaceSlug = created.slug;
       return created;
     }
 
     const refreshed = await this.getWorkspaces();
-    const created = refreshed.find((item) => item.slug === slug) ?? refreshed[0];
+    const created =
+      refreshed.find((item) => item.slug === slug) ?? refreshed[0];
     if (created) {
       this.workspaceId = created.id;
+      this.workspaceSlug = created.slug;
       return created;
     }
 
-    throw new Error(`Failed to ensure workspace ${slug}: ${res.status} ${res.statusText}`);
+    throw new Error(
+      `Failed to ensure workspace ${slug}: ${res.status} ${res.statusText}`,
+    );
   }
 
   async createIssue(title: string, opts?: Record<string, unknown>) {
@@ -162,7 +164,6 @@ export class TestApiClient {
     await this.authedFetch(`/api/issues/${id}`, { method: "DELETE" });
   }
 
-  /** Clean up all issues created during this test. */
   async cleanup() {
     for (const id of this.createdIssueIds) {
       try {
