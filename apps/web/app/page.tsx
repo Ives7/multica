@@ -4,8 +4,9 @@ import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
 import { useAuthStore } from "@multica/core/auth";
-import { useWorkspaceList } from "@multica/core/workspaces";
-import { resolvePostAuthDestination } from "@multica/core/workspaces/post-auth";
+import { resolvePostAuthDestination } from "@multica/core/paths";
+import { workspaceListOptions } from "@multica/core/workspace";
+import { useQuery } from "@tanstack/react-query";
 
 /**
  * Root route. The unauthenticated path is handled by AuthBootstrap (which
@@ -20,11 +21,11 @@ import { resolvePostAuthDestination } from "@multica/core/workspaces/post-auth";
 export default function RootPage() {
   const router = useRouter();
   const user = useAuthStore((s) => s.user);
-  const { data: workspaces, isFetched } = useWorkspaceList();
+  const { data: workspaces, isFetched } = useQuery(workspaceListOptions());
 
   useEffect(() => {
     if (!user || !isFetched) return;
-    const dest = resolvePostAuthDestination(workspaces ?? [], !!user.onboardedAt);
+    const dest = resolvePostAuthDestination(workspaces ?? [], user.onboarded_at != null);
     router.replace(dest);
   }, [user, isFetched, workspaces, router]);
 

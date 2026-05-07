@@ -58,7 +58,7 @@ async function redeemNonce(nonce: string): Promise<string | null> {
   // renderer uses). Fall back to the dev default if config didn't load.
   let apiBase = "http://localhost:8080";
   if (runtimeConfigResult.ok) {
-    apiBase = runtimeConfigResult.value.apiUrl ?? apiBase;
+    apiBase = runtimeConfigResult.config.apiUrl ?? apiBase;
   }
   try {
     const res = await fetch(`${apiBase}/api/handoff/redeem`, {

@@ -3,7 +3,8 @@
 import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useRef, useState } from "react";
 
-import { validateCliCallback } from "@multica-views/auth/cli-callback-validation";
+import { api } from "@multica/core/api";
+import { validateCliCallback } from "@multica/views/auth";
 
 /**
  * Post-login landing page for the desktop / CLI flows. Already
@@ -59,7 +60,6 @@ function Inner() {
 
     (async () => {
       try {
-        const { api } = await import("@multica/core/platform");
         const { nonce } = await api.issueHandoffNonce(kind);
         const target =
           kind === "desktop"

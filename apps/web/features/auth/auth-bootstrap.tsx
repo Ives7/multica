@@ -4,6 +4,7 @@ import { usePathname, useSearchParams } from "next/navigation";
 import { type ReactNode, useEffect, useState } from "react";
 
 import { ApiError } from "@multica/core/api/client";
+import { api } from "@multica/core/api";
 import { useAuthStore } from "@multica/core/auth";
 
 import {
@@ -47,7 +48,6 @@ export function AuthBootstrap({ children }: AuthBootstrapProps) {
 
     (async () => {
       try {
-        const { api } = await import("@multica/core/platform");
         const user = await api.getMe();
         if (cancelled) return;
         setUser(user);

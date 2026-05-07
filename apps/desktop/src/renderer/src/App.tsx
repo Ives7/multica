@@ -24,8 +24,8 @@ function AppContent() {
   const user = useAuthStore((s) => s.user);
   const isLoading = useAuthStore((s) => s.isLoading);
   const qc = useQueryClient();
-  // Deep-link login runs loginWithToken → syncToken → listWorkspaces →
-  // setQueryData sequentially. loginWithToken sets user+isLoading=false
+  // Deep-link login runs loginWithPAT → syncToken → listWorkspaces →
+  // setQueryData sequentially. loginWithPAT sets user+isLoading=false
   // as soon as getMe resolves, which would cause DesktopShell to mount
   // before the workspace list is hydrated and briefly see `!workspace`.
   // This local flag keeps the loading screen up until the whole chain
@@ -62,7 +62,7 @@ function AppContent() {
     return window.desktopAPI.onAuthToken(async (token) => {
       setBootstrapping(true);
       try {
-        await useAuthStore.getState().loginWithToken(token);
+        await useAuthStore.getState().loginWithPAT(token);
         // Seed React Query cache with the workspace list so the index-route
         // redirect (routes.tsx `IndexRedirect`) can resolve the initial
         // destination without a second fetch. Workspace side-effects

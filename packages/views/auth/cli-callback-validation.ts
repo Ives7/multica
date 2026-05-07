@@ -45,8 +45,9 @@ function isRfc1918(host: string): boolean {
   if (parts.length !== 4) return false;
   const nums = parts.map(Number);
   if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  if (nums[0] === 10) return true;
-  if (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) return true;
-  if (nums[0] === 192 && nums[1] === 168) return true;
+  const [a, b] = nums as [number, number, number, number];
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
   return false;
 }

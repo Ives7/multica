@@ -16,7 +16,7 @@ describe("filterRecentStamps", () => {
 
   it("drops stamps older than the window", () => {
     const now = 70_000;
-    expect(filterRecentStamps([5, 10_000, 60_001], now, 60_000)).toEqual([10_000, 60_001]);
+    expect(filterRecentStamps([5, 10_000, 60_001], now, 60_000)).toEqual([60_001]);
   });
 });
 

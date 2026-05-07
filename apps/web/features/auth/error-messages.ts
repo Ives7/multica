@@ -18,5 +18,5 @@ const MESSAGES: Record<string, string> = {
 };
 
 export function errorMessage(code: string): string {
-  return MESSAGES[code] ?? MESSAGES.UNKNOWN;
+  return MESSAGES[code] ?? "未知错误,请稍后重试";
 }

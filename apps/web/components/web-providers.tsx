@@ -6,10 +6,6 @@ import { createBrowserCookieLocaleAdapter } from "@multica/core/i18n/browser";
 import type { LocaleResources, SupportedLocale } from "@multica/core/i18n";
 import packageJson from "../package.json";
 import { WebNavigationProvider } from "@/platform/navigation";
-import {
-  setLoggedInCookie,
-  clearLoggedInCookie,
-} from "@/features/auth/auth-cookie";
 import { PageviewTracker } from "./pageview-tracker";
 
 // Legacy token in localStorage → keep this session in token mode so users who
@@ -65,8 +61,6 @@ export function WebProviders({
       apiBaseUrl={process.env.NEXT_PUBLIC_API_URL}
       wsUrl={deriveWsUrl()}
       cookieAuth={cookieAuth}
-      onLogin={setLoggedInCookie}
-      onLogout={clearLoggedInCookie}
       identity={identity}
       locale={locale}
       resources={resources}
