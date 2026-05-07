@@ -28,7 +28,7 @@ export interface Member {
 export interface User {
   id: string;
   name: string;
-  email: string;
+  email: string | null;
   avatar_url: string | null;
   onboarded_at: string | null;
   /**
@@ -62,7 +62,7 @@ export interface MemberWithUser {
   role: MemberRole;
   created_at: string;
   name: string;
-  email: string;
+  email: string | null;
   avatar_url: string | null;
 }
 

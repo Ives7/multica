@@ -32,6 +32,8 @@
     "section_profile": "个人资料",
     "click_avatar_hint": "点击上传头像",
     "name_label": "姓名",
+    "email_label": "邮箱",
+    "email_unavailable": "Lark 未提供",
     "save": "更新资料",
     "saving": "更新中...",
     "toast_avatar_updated": "头像已更新",

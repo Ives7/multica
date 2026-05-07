@@ -32,6 +32,8 @@
     "section_profile": "Profile",
     "click_avatar_hint": "Click to upload avatar",
     "name_label": "Name",
+    "email_label": "Email",
+    "email_unavailable": "Not provided by Lark",
     "save": "Update Profile",
     "saving": "Updating...",
     "toast_avatar_updated": "Avatar updated",

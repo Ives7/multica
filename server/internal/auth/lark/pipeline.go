@@ -69,7 +69,7 @@ func (p *Pipeline) ExecuteCallback(ctx context.Context, code string) (CallbackRe
 
 	user, err := p.queries.UpsertUserByUnionID(ctx, db.UpsertUserByUnionIDParams{
 		Name:      defaultName(info),
-		Email:     textOrNull(info.Email),
+		Email:     textOrNull(defaultEmail(info)),
 		AvatarUrl: textOrNull(info.AvatarURL),
 		UnionID:   pgtype.Text{String: info.UnionID, Valid: true},
 		OpenID:    textOrNull(info.OpenID),
@@ -112,16 +112,27 @@ func contains(haystack []string, needle string) bool {
 }
 
 func defaultName(info UserInfo) string {
-	if strings.TrimSpace(info.Name) != "" {
-		return info.Name
-	}
-	if info.Email != "" {
-		if at := strings.Index(info.Email, "@"); at > 0 {
-			return info.Email[:at]
+	for _, name := range []string{info.Name, info.Nickname, info.DisplayName, info.EnName} {
+		if strings.TrimSpace(name) != "" {
+			return strings.TrimSpace(name)
 		}
-		return info.Email
+	}
+	email := defaultEmail(info)
+	if email != "" {
+		if at := strings.Index(email, "@"); at > 0 {
+			return email[:at]
+		}
+		return email
 	}
 	return "Unnamed user"
+}
+
+func defaultEmail(info UserInfo) string {
+	email := strings.TrimSpace(info.Email)
+	if email != "" {
+		return email
+	}
+	return strings.TrimSpace(info.EnterpriseEmail)
 }
 
 func textOrNull(v string) pgtype.Text {

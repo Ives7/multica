@@ -36,7 +36,7 @@ func NewClient(appID, appSecret, redirectURI, domain, scopes string) *Client {
 		domain = "https://open.feishu.cn"
 	}
 	if scopes == "" {
-		scopes = "offline_access"
+		scopes = "offline_access contact:user.email:readonly"
 	}
 	c := &Client{
 		appID:       appID,
@@ -77,12 +77,16 @@ type TokenResponse struct {
 
 // UserInfo mirrors authen/v1/user_info's `data` payload.
 type UserInfo struct {
-	UnionID   string `json:"union_id"`
-	OpenID    string `json:"open_id"`
-	TenantKey string `json:"tenant_key"`
-	Name      string `json:"name"`
-	AvatarURL string `json:"avatar_url"`
-	Email     string `json:"email"`
+	UnionID         string `json:"union_id"`
+	OpenID          string `json:"open_id"`
+	TenantKey       string `json:"tenant_key"`
+	Name            string `json:"name"`
+	Nickname        string `json:"nickname"`
+	DisplayName     string `json:"display_name"`
+	EnName          string `json:"en_name"`
+	AvatarURL       string `json:"avatar_url"`
+	Email           string `json:"email"`
+	EnterpriseEmail string `json:"enterprise_email"`
 }
 
 type larkEnvelope struct {

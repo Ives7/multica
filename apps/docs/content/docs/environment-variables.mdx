@@ -34,7 +34,7 @@ A self-hosted Multica [server](/self-host-quickstart) reads its configuration fr
 | `LARK_APP_SECRET` | empty | Lark / Feishu app secret |
 | `LARK_REDIRECT_URI` | `http://localhost:8080/api/auth/lark/callback` | Backend OAuth callback URL; must exactly match the Lark app security setting |
 | `LARK_OAUTH_DOMAIN` | `https://open.feishu.cn` | Lark API domain. Use `https://open.larksuite.com` for the international region |
-| `LARK_OAUTH_SCOPES` | `offline_access` | Space-separated OAuth scopes |
+| `LARK_OAUTH_SCOPES` | `offline_access contact:user.email:readonly` | Space-separated OAuth scopes |
 | `ALLOWED_TENANT_KEYS` | empty | Comma-separated Lark tenant allowlist. Empty rejects everyone |
 | `CSRF_SECRET` | empty | HMAC key for `multica_csrf`; must be at least 32 bytes |
 | `SESSION_TTL_SECONDS` | `604800` | Browser session sliding TTL, default 7 days |

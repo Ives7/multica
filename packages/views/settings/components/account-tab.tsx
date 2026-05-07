@@ -117,6 +117,15 @@ export function AccountTab() {
                 className="mt-1"
               />
             </div>
+            <div>
+              <Label className="text-xs text-muted-foreground">{t(($) => $.account.email_label)}</Label>
+              <Input
+                type="email"
+                value={user?.email ?? t(($) => $.account.email_unavailable)}
+                readOnly
+                className="mt-1 text-muted-foreground"
+              />
+            </div>
             <div className="flex items-center justify-end gap-2 pt-1">
               <Button
                 size="sm"

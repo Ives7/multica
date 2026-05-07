@@ -113,7 +113,11 @@ func TestDefaultName(t *testing.T) {
 		want string
 	}{
 		{"name preferred", UserInfo{Name: "Alice", Email: "a@b.c"}, "Alice"},
+		{"nickname fallback", UserInfo{Nickname: "Ali", Email: "a@b.c"}, "Ali"},
+		{"display name fallback", UserInfo{DisplayName: "Alice D", Email: "a@b.c"}, "Alice D"},
+		{"english name fallback", UserInfo{EnName: "Alice E", Email: "a@b.c"}, "Alice E"},
 		{"trimmed empty falls back", UserInfo{Name: "   ", Email: "alice@example.com"}, "alice"},
+		{"enterprise email fallback", UserInfo{EnterpriseEmail: "alice@corp.example"}, "alice"},
 		{"no email no name", UserInfo{}, "Unnamed user"},
 		{"email without @", UserInfo{Email: "weird"}, "weird"},
 	}
@@ -121,6 +125,25 @@ func TestDefaultName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := defaultName(tc.in); got != tc.want {
 				t.Fatalf("defaultName(%+v) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDefaultEmail(t *testing.T) {
+	cases := []struct {
+		name string
+		in   UserInfo
+		want string
+	}{
+		{"email preferred", UserInfo{Email: " user@example.com ", EnterpriseEmail: "corp@example.com"}, "user@example.com"},
+		{"enterprise fallback", UserInfo{EnterpriseEmail: " corp@example.com "}, "corp@example.com"},
+		{"empty", UserInfo{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := defaultEmail(tc.in); got != tc.want {
+				t.Fatalf("defaultEmail(%+v) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

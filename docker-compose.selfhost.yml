@@ -62,7 +62,7 @@ services:
       LARK_APP_SECRET: ${LARK_APP_SECRET:-}
       LARK_REDIRECT_URI: ${LARK_REDIRECT_URI:-http://localhost:8080/api/auth/lark/callback}
       LARK_OAUTH_DOMAIN: ${LARK_OAUTH_DOMAIN:-https://open.feishu.cn}
-      LARK_OAUTH_SCOPES: ${LARK_OAUTH_SCOPES:-offline_access}
+      LARK_OAUTH_SCOPES: "${LARK_OAUTH_SCOPES:-offline_access contact:user.email:readonly}"
       ALLOWED_TENANT_KEYS: ${ALLOWED_TENANT_KEYS:-}
       CSRF_SECRET: ${CSRF_SECRET:-}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}

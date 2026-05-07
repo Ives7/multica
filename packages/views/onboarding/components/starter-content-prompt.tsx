@@ -88,7 +88,7 @@ export function StarterContentPrompt() {
       const questionnaire = mergeQuestionnaire(user.onboarding_questionnaire);
       const payload = buildImportPayload({
         workspaceId: workspace.id,
-        userName: user.name || user.email,
+        userName: user.name || user.email || "",
         questionnaire,
         locale: resolveLocale(i18n.language),
       });
