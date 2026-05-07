@@ -2,7 +2,7 @@
 
 import { useEffect, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { getApi } from "../api";
+import { ApiError, getApi } from "../api";
 import { useAuthStore } from "../auth";
 import {
   captureSignupSource,
@@ -92,6 +92,11 @@ export function AuthInitializer({
           qc.setQueryData(workspaceKeys.list(), wsList);
         })
         .catch((err) => {
+          if (err instanceof ApiError && err.status === 401) {
+            logger.debug("cookie auth init skipped: unauthenticated");
+            onAuthFailure();
+            return;
+          }
           logger.error("cookie auth init failed", err);
           onAuthFailure();
         });
