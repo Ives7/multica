@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -65,18 +66,18 @@ func (h *Handler) LarkCallback(w http.ResponseWriter, r *http.Request) {
 		cookieState = c.Value
 	}
 	if queryState == "" || cookieState == "" || queryState != cookieState {
-		http.Redirect(w, r, "/auth/error?code=INVALID_STATE", http.StatusFound)
+		redirectToFrontend(w, r, "/auth/error?code=INVALID_STATE")
 		return
 	}
 
 	opts, err := h.LarkState.Consume(r.Context(), queryState)
 	if err != nil {
-		http.Redirect(w, r, "/auth/error?code=INVALID_STATE", http.StatusFound)
+		redirectToFrontend(w, r, "/auth/error?code=INVALID_STATE")
 		return
 	}
 
 	if queryCode == "" {
-		http.Redirect(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED", http.StatusFound)
+		redirectToFrontend(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED")
 		return
 	}
 
@@ -84,16 +85,16 @@ func (h *Handler) LarkCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, lark.ErrTenantNotAllowed):
-			http.Redirect(w, r, "/auth/error?code=TENANT_NOT_ALLOWED", http.StatusFound)
+			redirectToFrontend(w, r, "/auth/error?code=TENANT_NOT_ALLOWED")
 		case errors.Is(err, lark.ErrLarkUpstreamTimeout):
 			slog.Warn("lark callback: upstream timeout", "error", err)
-			http.Redirect(w, r, "/auth/error?code=LARK_UPSTREAM_TIMEOUT", http.StatusFound)
+			redirectToFrontend(w, r, "/auth/error?code=LARK_UPSTREAM_TIMEOUT")
 		case errors.Is(err, lark.ErrLarkTokenExchange):
 			slog.Warn("lark callback: token exchange failed", "error", err)
-			http.Redirect(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED", http.StatusFound)
+			redirectToFrontend(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED")
 		default:
 			slog.Error("lark callback: unexpected error", "error", err)
-			http.Redirect(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED", http.StatusFound)
+			redirectToFrontend(w, r, "/auth/error?code=LARK_TOKEN_EXCHANGE_FAILED")
 		}
 		return
 	}
@@ -111,12 +112,12 @@ func (h *Handler) LarkCallback(w http.ResponseWriter, r *http.Request) {
 	sid, err := h.SessionStore.Create(r.Context(), payload)
 	if err != nil {
 		slog.Error("lark callback: session create failed", "error", err)
-		http.Redirect(w, r, "/auth/error?code=SESSION_PERSIST_FAILED", http.StatusFound)
+		redirectToFrontend(w, r, "/auth/error?code=SESSION_PERSIST_FAILED")
 		return
 	}
 	if err := auth.SetAuthCookies(w, sid, h.SessionStore.TTL()); err != nil {
 		slog.Error("lark callback: set cookies failed", "error", err)
-		http.Redirect(w, r, "/auth/error?code=SESSION_PERSIST_FAILED", http.StatusFound)
+		redirectToFrontend(w, r, "/auth/error?code=SESSION_PERSIST_FAILED")
 		return
 	}
 
@@ -125,7 +126,7 @@ func (h *Handler) LarkCallback(w http.ResponseWriter, r *http.Request) {
 	// to "/" for plain browser logins.
 	if opts.Platform == "desktop" || opts.CLICallback != "" {
 		dst := buildHandoffURL(opts)
-		http.Redirect(w, r, dst, http.StatusFound)
+		redirectToFrontend(w, r, dst)
 		return
 	}
 
@@ -133,7 +134,22 @@ func (h *Handler) LarkCallback(w http.ResponseWriter, r *http.Request) {
 	if dst == "" {
 		dst = "/"
 	}
-	http.Redirect(w, r, dst, http.StatusFound)
+	redirectToFrontend(w, r, dst)
+}
+
+func redirectToFrontend(w http.ResponseWriter, r *http.Request, path string) {
+	http.Redirect(w, r, frontendRedirectURL(path), http.StatusFound)
+}
+
+func frontendRedirectURL(path string) string {
+	if path == "" || path[0] != '/' {
+		path = "/"
+	}
+	origin := strings.TrimRight(strings.TrimSpace(os.Getenv("FRONTEND_ORIGIN")), "/")
+	if origin == "" {
+		origin = "http://localhost:3000"
+	}
+	return origin + path
 }
 
 // buildHandoffURL constructs /auth/handoff?... preserving platform /
